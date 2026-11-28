@@ -1,7 +1,7 @@
 import { AvnuOptions, Quote, QuoteRequest, getQuotes } from "@avnu/avnu-sdk"
 import { BigNumber } from "@ethersproject/bignumber"
 import { Account } from "starknet"
-import { FALLING_KNIFE_BUYBACK_CAP, FALLING_KNIFE_DECAY_HOURS, FALLING_KNIFE_MATCH_COUNT, FALLING_KNIFE_TX_COUNT, MIN_GAS_FEES, TIP_FEE_STRK, TRADE_DIFFERENCE_1000, TREND_GAP_MOVE_1000 } from "./conts"
+import { BUYBACK_MIN_MULTIPLIER, FALLING_KNIFE_BUYBACK_CAP, FALLING_KNIFE_DECAY_HOURS, FALLING_KNIFE_MATCH_COUNT, FALLING_KNIFE_TX_COUNT, MIN_GAS_FEES, TIP_FEE_STRK, TRADE_DIFFERENCE_1000, TREND_GAP_MOVE_1000 } from "./conts"
 import { EthOrStrk, QuoteData, TxData } from "./types"
 import { applyRatio, getRatio } from "./math"
 import { applyTrendGap, TrendGap } from "./trendGap"
@@ -10,24 +10,24 @@ import { effectiveCounter, getLastOpeningTimestamp } from "./fallingKnife"
 export { effectiveCounter, getLastOpeningTimestamp } from "./fallingKnife"
 
 // opening gap for a quote: the trend gap compares the quote's market ratio (before our fee deduction) with the trend reference
-function getOpenDifference(sell: EthOrStrk, quote: Quote, openDifference: BigNumber, trendGap?: TrendGap): BigNumber {
+function getOpenDifference(sell: EthOrStrk, quote: Quote, openDifference: BigNumber, trendGap: TrendGap | undefined, suppressLogs: boolean): BigNumber {
     const quoteRatio = getTxRatio(sell, BigNumber.from(quote.sellAmount), BigNumber.from(quote.buyAmount))
     const { difference, move } = applyTrendGap(sell, openDifference, trendGap, quoteRatio, TREND_GAP_MOVE_1000 / 1000)
-    if (move !== undefined && !difference.eq(openDifference))
+    if (!suppressLogs && move !== undefined && !difference.eq(openDifference))
         console.log(`trend gap: ratio moved ${((Math.exp(move) - 1) * 100).toFixed(1)}% vs reference ${trendGap?.refRatio.toFixed(0)}, open difference for selling ${sell}: ${openDifference.toString()} -> ${difference.toString()}`)
     return difference
 }
 
-export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: Account, avnuOptions: AvnuOptions, ratio: BigNumber, tx: TxData, unMatched: TxData[] = [], failedFees: BigNumber = BigNumber.from('0'), maxTrackedFee?: BigNumber, openDifference: BigNumber = TRADE_DIFFERENCE_1000, trendGap?: TrendGap): Promise<QuoteData | undefined> {
+export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: Account, avnuOptions: AvnuOptions, ratio: BigNumber, tx: TxData, unMatched: TxData[] = [], failedFees: BigNumber = BigNumber.from('0'), maxTrackedFee?: BigNumber, openDifference: BigNumber = TRADE_DIFFERENCE_1000, trendGap?: TrendGap, suppressLogs = false, minBuybackMultiplier = BUYBACK_MIN_MULTIPLIER): Promise<QuoteData | undefined> {
     // We get the quotes for the amount we want to sell and then check if we make enough profit
     const quotes: Quote[] = await getAvnuQuotes(sell, sellAmount, account.address, avnuOptions)
-    if (quotes.length)
+    if (quotes.length && (!suppressLogs || quotes[0].sellAmount === 0n || (sell === 'strk' && quotes[0].buyAmount === 0n)))
         recordQuoteRatio(sell, getTxRatio(sell, BigNumber.from(quotes[0].sellAmount), BigNumber.from(quotes[0].buyAmount)).toString())
     let quote: QuoteData | undefined
-    const matchDifference = getMatchTradeDifference([tx])
+    const matchDifference = getMatchTradeDifference([tx], minBuybackMultiplier)
     // We get a list of quotes - it seems we always get one, but maybe in the future there will be more so we compare them
     quotes.forEach((q) => {
-        const data = checkQuote(sell, q, quote?.ratio || ratio, tx, failedFees, matchDifference, getOpenDifference(sell, q, openDifference, trendGap), maxTrackedFee, getPriorFees(sell, [tx]))
+        const data = checkQuote(sell, q, quote?.ratio || ratio, tx, failedFees, matchDifference, getOpenDifference(sell, q, openDifference, trendGap, suppressLogs), maxTrackedFee, getPriorFees(sell, [tx]), suppressLogs)
         if (data) {
             quote = data
             if (quote.wasMatch) {
@@ -49,10 +49,10 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
             if (testTx?.sell && testTx.sell !== sell) {
                 let testRatio = getTxRatio(testTx.sell, BigNumber.from(testTx.sellAmount), BigNumber.from(testTx.buyAmount))
                 if (!isGoodRatio(sell, testRatio, quote.ratio)) {
-                    console.log(' tx has not a good ratio', sell, testTx.sellAmount, testTx.buyAmount, quote.ratio.toString(), testRatio.toString())
+                    if (!suppressLogs) console.log(' tx has not a good ratio', sell, testTx.sellAmount, testTx.buyAmount, quote.ratio.toString(), testRatio.toString())
                     break
                 }
-                console.log('tx has a good ratio', sell, testTx.sellAmount, testTx.buyAmount, quote.ratio.toString(), testRatio.toString())
+                if (!suppressLogs) console.log('tx has a good ratio', sell, testTx.sellAmount, testTx.buyAmount, quote.ratio.toString(), testRatio.toString())
 
                 newSellAmount = newSellAmount.add(BigNumber.from(testTx.sellAmount))
                 newBuyAmount = newBuyAmount.add(BigNumber.from(testTx.buyAmount))
@@ -61,7 +61,7 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
                 matchedTxs.push(testTx)
 
                 if (matchedTx.length > 1) {
-                    console.log(`we found ${matchedTx.length} tx to combine`)
+                    if (!suppressLogs) console.log(`we found ${matchedTx.length} tx to combine`)
                     const quotes: Quote[] = await getAvnuQuotes(sell, newBuyAmount, account.address, avnuOptions)
                     const txSell = sell === 'eth' ? 'strk' : 'eth'
                     const combinedTestTx: TxData = {
@@ -71,10 +71,10 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
                         hash: 'combined'
                     }
                     testRatio = getTxRatio(txSell, newSellAmount, newBuyAmount)
-                    const combinedDifference = getMatchTradeDifference(matchedTxs)
+                    const combinedDifference = getMatchTradeDifference(matchedTxs, minBuybackMultiplier)
                     // We get a list of quotes - it seems we always get one, but maybe in the future there will be more so we compare them
                     quotes.forEach((q) => {
-                        const data = checkQuote(sell, q, testRatio, combinedTestTx, failedFees, combinedDifference, getOpenDifference(sell, q, openDifference, trendGap), maxTrackedFee, priorFees)
+                        const data = checkQuote(sell, q, testRatio, combinedTestTx, failedFees, combinedDifference, getOpenDifference(sell, q, openDifference, trendGap, suppressLogs), maxTrackedFee, priorFees, suppressLogs)
                         if (data?.quote) {
                             quote = { ...data, matchedTx }
                             testRatio = quote.ratio
@@ -88,7 +88,7 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
         }
 
         if (matchedTx.length <= 1) {
-            console.log(`no new tx's found for selling ${sell}`)
+            if (!suppressLogs) console.log(`no new tx's found for selling ${sell}`)
         }
     }
     return quote
@@ -97,7 +97,7 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
 // check the quote for selling 
 // matchDifference is the gain (per mille) needed when this quote would counter trade tx,
 // openDifference the ratio gap (per mille) needed to open a new trade
-function checkQuote(sell: EthOrStrk, quote: Quote, ratio: BigNumber, tx: TxData, failedFees: BigNumber, matchDifference: BigNumber, openDifference: BigNumber, maxTrackedFee?: BigNumber, priorFees: BigNumber = BigNumber.from("0")): QuoteData | undefined {
+function checkQuote(sell: EthOrStrk, quote: Quote, ratio: BigNumber, tx: TxData, failedFees: BigNumber, matchDifference: BigNumber, openDifference: BigNumber, maxTrackedFee: BigNumber | undefined, priorFees: BigNumber, suppressLogs: boolean): QuoteData | undefined {
     const buyAmount = BigNumber.from(quote.buyAmount)
     const sellAmount = BigNumber.from(quote.sellAmount)
     // calculate the ratio of the quote
@@ -106,21 +106,21 @@ function checkQuote(sell: EthOrStrk, quote: Quote, ratio: BigNumber, tx: TxData,
 
     let doTrade = false
     let wasMatch = false
-    console.log(`check quote for ${sell}, sell: ${sellAmount.toString()}, buy: ${buyAmount.toString()} -> ratio: ${tradeRatio.toString()}, estimatedFees: ${quote.gasFees.toString()}`)
+    if (!suppressLogs) console.log(`check quote for ${sell}, sell: ${sellAmount.toString()}, buy: ${buyAmount.toString()} -> ratio: ${tradeRatio.toString()}, estimatedFees: ${quote.gasFees.toString()}`)
     // Only if the quote is good enough we make more test
     if (!isGoodRatio(sell, ratio, tradeRatio)) {
-        console.log(`no selling ${sell} because ratio is to low target: ${ratio.toString()}, trade: ${tradeRatio.toString()}`)
+        if (!suppressLogs) console.log(`no selling ${sell} because ratio is to low target: ${ratio.toString()}, trade: ${tradeRatio.toString()}`)
         return
     }
-    console.log(`maybe ${sell} because ratio is ok target: ${ratio.toString()}, trade: ${tradeRatio.toString()}`)
+    if (!suppressLogs) console.log(`maybe ${sell} because ratio is ok target: ${ratio.toString()}, trade: ${tradeRatio.toString()}`)
     // Let's get the fees and make a quick check if the fees are higher then the buy amount
-    const feesStrk = getFeesStrk(quote, ratio, maxTrackedFee)
+    const feesStrk = getFeesStrk(quote, ratio, maxTrackedFee, suppressLogs)
     // convert the strk fee into the buy token so it can be deducted from the buy amount below.
     // for strk sells that is applyRatio(ratio, strk) - and applyRatio(ratio, undefined, x) maps back with the
     // same rounding, so the buy-token fee converts losslessly back to strk when the trade gets tracked
     const fees = sell === 'strk' ? applyRatio(ratio, feesStrk) : feesStrk
     if (fees.gte(buyAmount)) {
-        console.log(`no selling ${sell} because fees to high: ${fees.toString()}`)
+        if (!suppressLogs) console.log(`no selling ${sell} because fees to high: ${fees.toString()}`)
         if (!tx.matchedBy && tx.sell !== sell) {
             return {
                 ratio: originTradeRatio
@@ -133,7 +133,7 @@ function checkQuote(sell: EthOrStrk, quote: Quote, ratio: BigNumber, tx: TxData,
     tradeRatio = getTxRatio(sell, sellAmount, fixedBuyAmount)
 
     if (!isGoodRatio(sell, ratio, tradeRatio)) {
-        console.log(`no selling ${sell} because trade is not good enough for fixed amount ${fixedBuyAmount.toString()}`)
+        if (!suppressLogs) console.log(`no selling ${sell} because trade is not good enough for fixed amount ${fixedBuyAmount.toString()}`)
         if (!tx.matchedBy && tx.sell !== sell) {
             return {
                 ratio: originTradeRatio
@@ -145,23 +145,23 @@ function checkQuote(sell: EthOrStrk, quote: Quote, ratio: BigNumber, tx: TxData,
     let minBuyAmount: BigNumber | undefined
     // if there is an open tx where we sold eth then we compare the quote with it
     if (tx.sellAmount !== undefined && !tx.matchedBy && tx.sell !== sell) {
-        minBuyAmount = checkTxGain(sell, BigNumber.from(tx.sellAmount), fixedBuyAmount, failedFees, priorFees, tradeRatio, matchDifference, quote.estimatedSlippage)
+        minBuyAmount = checkTxGain(sell, BigNumber.from(tx.sellAmount), fixedBuyAmount, failedFees, priorFees, tradeRatio, matchDifference, quote.estimatedSlippage, suppressLogs)
         if (minBuyAmount) {
             doTrade = true
             wasMatch = true
         } else {
-            console.log(`no selling ${sell} against tx sell amount: ${tx.sellAmount.toString()} vs. buy ${fixedBuyAmount.toString()} with fees: ${fees.toString()}`)
+            if (!suppressLogs) console.log(`no selling ${sell} against tx sell amount: ${tx.sellAmount.toString()} vs. buy ${fixedBuyAmount.toString()} with fees: ${fees.toString()}`)
             return {
                 ratio: originTradeRatio
             }
         }
         // If not we compare the ratios 
     } else {
-        minBuyAmount = fixedBuyAmount ? checkNextTradeDifference(sell, fixedBuyAmount, ratio, tradeRatio, openDifference, quote.estimatedSlippage) : undefined
+        minBuyAmount = fixedBuyAmount ? checkNextTradeDifference(sell, fixedBuyAmount, ratio, tradeRatio, openDifference, quote.estimatedSlippage, suppressLogs) : undefined
         if (minBuyAmount) {
             doTrade = true
         } else {
-            console.log(`no selling ${sell} as trade is not good enough with fixed trade amount: ${fixedBuyAmount.toString()}`)
+            if (!suppressLogs) console.log(`no selling ${sell} as trade is not good enough with fixed trade amount: ${fixedBuyAmount.toString()}`)
         }
     }
     if (doTrade && minBuyAmount) {
@@ -169,7 +169,7 @@ function checkQuote(sell: EthOrStrk, quote: Quote, ratio: BigNumber, tx: TxData,
         const maxFees = buyAmount.sub(minBuyAmount)
         // convert to strk the same way fees were converted into the buy token above
         const maxFeesStrk = sell === 'strk' ? applyRatio(ratio, undefined, maxFees) : maxFees
-        console.log(`maxFeesStrk: ${maxFeesStrk.toString()}, maxFees (buy token): ${maxFees.toString()}`)
+        if (!suppressLogs) console.log(`maxFeesStrk: ${maxFeesStrk.toString()}, maxFees (buy token): ${maxFees.toString()}`)
         return {
             quote,
             ratio: tradeRatio,
@@ -201,8 +201,8 @@ export function getFallingKnife(transactions: TxData[], now = Date.now(), decayH
 
 // gain (per mille) needed to counter trade the given trades: TRADE_DIFFERENCE_1000 * the highest falling-knife
 // counter among them, capped at FALLING_KNIFE_BUYBACK_CAP (the counter can reach FALLING_KNIFE_TX_COUNT)
-export function getMatchTradeDifference(txs: TxData[]): BigNumber {
-    const counter = Math.max(1, ...txs.map((t) => Math.min(t.fallingKnifeCounter ?? 1, FALLING_KNIFE_BUYBACK_CAP)))
+export function getMatchTradeDifference(txs: TxData[], minMultiplier = 1): BigNumber {
+    const counter = Math.max(minMultiplier, ...txs.map((t) => Math.min(t.fallingKnifeCounter ?? 1, FALLING_KNIFE_BUYBACK_CAP)))
     return TRADE_DIFFERENCE_1000.mul(counter)
 }
 
@@ -263,16 +263,18 @@ function addPercentPoint(amount: BigNumber, percent: BigNumber): BigNumber {
 }
 
 // returns the minimum buy amount (including slippage) that keeps this trade profitable, or undefined if the trade isn't good
-function checkTxGain(sell: EthOrStrk, targetAmount: BigNumber, tradeAmount: BigNumber, failedFees: BigNumber, priorFees: BigNumber, ratio: BigNumber, tradeDifference: BigNumber, slippage = 0.005): BigNumber | undefined {
+function checkTxGain(sell: EthOrStrk, targetAmount: BigNumber, tradeAmount: BigNumber, failedFees: BigNumber, priorFees: BigNumber, ratio: BigNumber, tradeDifference: BigNumber, slippage: number = 0.005, suppressLogs: boolean): BigNumber | undefined {
     const ajustedFailedFees = sell === 'eth' || failedFees.eq(BigNumber.from('0')) ? failedFees : applyRatio(ratio, failedFees, undefined)
     const totalTarget = addPercentPoint(targetAmount, tradeDifference).add(ajustedFailedFees).add(priorFees)
     let isGood = totalTarget.lt(tradeAmount)
-    const dif = tradeAmount.mul(1000).div(totalTarget);
-    console.log(`checkTxGain isGood: ${isGood} sell:${sell}, target: ${targetAmount.toString()}, sell percent: ${tradeDifference}, total target: ${totalTarget.toString()}, with failed fees: ${failedFees.toString()}, ajustedFailedFees: ${ajustedFailedFees.toString()}, prior fees: ${priorFees.toString()}, trade: ${tradeAmount.toString()}, div: ${dif.toString()}%`)
+    if (!suppressLogs || totalTarget.isZero()) {
+        const dif = tradeAmount.mul(1000).div(totalTarget);
+        if (!suppressLogs) console.log(`checkTxGain isGood: ${isGood} sell:${sell}, target: ${targetAmount.toString()}, sell percent: ${tradeDifference}, total target: ${totalTarget.toString()}, with failed fees: ${failedFees.toString()}, ajustedFailedFees: ${ajustedFailedFees.toString()}, prior fees: ${priorFees.toString()}, trade: ${tradeAmount.toString()}, div: ${dif.toString()}%`)
+    }
     if (isGood) {
         const withSlippage = addSlippage(totalTarget, slippage)
         isGood = withSlippage.lt(tradeAmount)
-        console.log(`checkTxGain isGood: ${isGood} after slippage: ${slippage}, target with Slippage: ${withSlippage.toString()}`)
+        if (!suppressLogs) console.log(`checkTxGain isGood: ${isGood} after slippage: ${slippage}, target with Slippage: ${withSlippage.toString()}`)
         if (isGood) {
             return withSlippage
         }
@@ -287,7 +289,7 @@ function addSlippage(amount: BigNumber, slippage = 0.01) {
 }
 
 // returns the minimum buy amount (including slippage) that keeps this trade profitable, or undefined if the trade isn't good
-function checkNextTradeDifference(sell: EthOrStrk, tradeAmount: BigNumber, oldRatio: BigNumber, newRatio: BigNumber, tradeDifference: BigNumber, slippage = 0.005): BigNumber | undefined {
+function checkNextTradeDifference(sell: EthOrStrk, tradeAmount: BigNumber, oldRatio: BigNumber, newRatio: BigNumber, tradeDifference: BigNumber, slippage: number = 0.005, suppressLogs: boolean): BigNumber | undefined {
     let withOldRatio: BigNumber
     if (sell === 'eth') {
         withOldRatio = tradeAmount.mul(oldRatio).div(newRatio)
@@ -296,12 +298,14 @@ function checkNextTradeDifference(sell: EthOrStrk, tradeAmount: BigNumber, oldRa
     }
     const totalTarget = addPercentPoint(withOldRatio, tradeDifference)
     let isGood = totalTarget.lt(tradeAmount)
-    const dif = tradeAmount.mul(1000).div(totalTarget);
-    console.log(`checkNextTradeDifference isGood: ${isGood} sell:${sell} with old ratio: ${withOldRatio} min percent gain: ${tradeDifference} total target: ${totalTarget.toString()} trade: ${tradeAmount.toString()}, div: ${dif.toString()}%`)
+    if (!suppressLogs || totalTarget.isZero()) {
+        const dif = tradeAmount.mul(1000).div(totalTarget);
+        if (!suppressLogs) console.log(`checkNextTradeDifference isGood: ${isGood} sell:${sell} with old ratio: ${withOldRatio} min percent gain: ${tradeDifference} total target: ${totalTarget.toString()} trade: ${tradeAmount.toString()}, div: ${dif.toString()}%`)
+    }
     if (isGood) {
         const withSlippage = addSlippage(totalTarget, slippage)
         isGood = withSlippage.lt(tradeAmount)
-        console.log(`checkNextTradeDifference isGood: ${isGood} after slippage: ${slippage}, target with Slippage: ${withSlippage.toString()}`)
+        if (!suppressLogs) console.log(`checkNextTradeDifference isGood: ${isGood} after slippage: ${slippage}, target with Slippage: ${withSlippage.toString()}`)
         if (isGood) {
             return withSlippage
         }
@@ -309,7 +313,7 @@ function checkNextTradeDifference(sell: EthOrStrk, tradeAmount: BigNumber, oldRa
 }
 
 // fee estimate in strk; avnu quotes the gas part in strk, then we apply our floor and add the tip on top
-function getFeesStrk(quote: Quote, ratio: BigNumber, maxTrackedFee?: BigNumber): BigNumber {
+function getFeesStrk(quote: Quote, ratio: BigNumber, maxTrackedFee: BigNumber | undefined, suppressLogs: boolean): BigNumber {
     // avnu always quotes gasFees in STRK (FRI), regardless of sell/buy token or fee.feeToken
     const gasFeesStrk = BigNumber.from(quote.gasFees)
     // quoted gas fees can be underestimated, so we never go below the highest fee actually paid recently (falls back to MIN_GAS_FEES)
@@ -317,7 +321,7 @@ function getFeesStrk(quote: Quote, ratio: BigNumber, maxTrackedFee?: BigNumber):
     const flooredFeesStrk = gasFeesStrk.gt(floor) ? gasFeesStrk : floor
     // the priority tip is paid on top at execution time and isn't part of avnu's quoted gasFees
     const totalFeesStrk = flooredFeesStrk.add(TIP_FEE_STRK)
-    console.log(`feesStrk: ${totalFeesStrk}, gasFeesStrk: ${gasFeesStrk}, floor: ${floor}, tipFeeStrk: ${TIP_FEE_STRK.toString()}, quote.estimatedSlippage: ${quote.estimatedSlippage}`)
+    if (!suppressLogs) console.log(`feesStrk: ${totalFeesStrk}, gasFeesStrk: ${gasFeesStrk}, floor: ${floor}, tipFeeStrk: ${TIP_FEE_STRK.toString()}, quote.estimatedSlippage: ${quote.estimatedSlippage}`)
     return totalFeesStrk
 }
 

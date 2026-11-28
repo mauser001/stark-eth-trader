@@ -1,6 +1,9 @@
 node_modules/
 dist/
 data/
+bot-startups.jsonl
+quote-replay-exclusions.jsonl
+quote-replay-exclusions.jsonl.lock
 .env
 dev.env
 prod.env

@@ -9,14 +9,14 @@ Object.assign(process.env, {
     SELL_PERCENT: '3', TRADE_DIFFERENCE_1000: '5', MIN_SEL_AMOUNT_ETH: '1000000000000000',
     MIN_SEL_AMOUNT_STRK: '5000000000000000000', MIN_GAS_FEES: '1000000000000000000', TIP: '0'
 });
-const { loadRows, seedHistory, effectiveCounter, initialRatioFilter, replay, args, comparisonCases, runCases, sortResults } = require('../scripts/replayQuotes.cjs');
+const { loadRows, seedHistory, effectiveCounter, initialRatioFilter, openingRatioFilter, replay, args, comparisonCases, shortlistCases, runCases, runSeedCases, sortResults, materialDominator, exclusionContext, readExclusions, updateExclusions } = require('../scripts/replayQuotes.cjs');
 const wad = n => (BigInt(n) * 10n ** 18n).toString();
 const t0 = Date.UTC(2026, 9, 17);
 const seed = [{
     hash: 'open', timestamp: t0 - 24 * 3600000, sell: 'eth', status: 'SUCCEEDED',
     sellAmount: wad(1), buyAmount: wad(1000), balanceEth: wad(10), balanceStrk: wad(2000)
 }];
-const options = { gas: .23, slippage: .003, fillLoss: 0, cooldown: 20, failedFees: '0', decayHours: 6 };
+const options = { gas: .23, slippage: .003, fillLoss: 0, cooldown: 20, failedFees: '0', decayHours: 6, failureRate: 0, minBuybackMultiplier: 1 };
 
 test('initial quote rejection matches production ratio checks at rounding boundaries', () => {
     const { BigNumber } = require('@ethersproject/bignumber');
@@ -44,6 +44,40 @@ test('initial quote rejection matches production ratio checks at rounding bounda
     assert.equal(initialRatioFilter('strk', 1n, 0n, 100000n)(100001n), true);
 });
 
+test('opening filter retains the strict profitability boundary and invalid-input diagnostics', () => {
+    const filter = openingRatioFilter(10n ** 18n, 100000000n, 100000n, 5n, 300n);
+    assert.equal(filter(100801500n), false);
+    assert.equal(filter(100801501n), true);
+    assert.equal(openingRatioFilter(1n, 1n, 100000n, 5n, 300n)(1n), true);
+    assert.equal(openingRatioFilter(0n, 1n, 100000n, 5n, 300n)(1n), true);
+});
+
+test('opening filter preserves replay outcomes across trade and rounding boundaries', async () => {
+    const rows = Array.from({ length: 240 }, (_, i) => ({
+        ts: t0 + i * 60000,
+        eth: i % 19 === 0 ? null : BigInt(99000000 + (i * 193147) % 22000000),
+        strk: i % 17 === 0 ? null : BigInt(99000000 + ((i + 2) * 193147) % 22000000)
+    })).map(row => row.eth || row.strk ? row : { ...row, eth: 100000000n });
+    for (const variant of [
+        options,
+        { ...options, failureRate: .1, failureFee: .5, failureSeed: 28 },
+        { ...options, gas: .57, slippage: 0, sellPercent: 1, decayHours: 0 },
+        { ...options, slippage: .01, sellPercent: 10, trendDays: 7, trendMove1000: 50 }
+    ]) {
+        const baseline = await replay(seed, rows, variant, undefined, undefined, true, false);
+        assert(baseline.opens > 0 && baseline.closes > 0);
+        const optimized = await replay(seed, rows, variant);
+        assert.deepEqual(optimized, baseline);
+    }
+    const invalidSlippageRows = [
+        { ts: t0, eth: 100000001n, strk: null },
+        { ts: t0 + 60000, eth: 100000001n, strk: null }
+    ];
+    const invalid = { ...options, slippage: NaN };
+    assert.deepEqual(await replay(seed, invalidSlippageRows, invalid),
+        await replay(seed, invalidSlippageRows, invalid, undefined, undefined, true, false));
+});
+
 test('counter decay relaxes slowly, clamps at zero and re-arms after an opening', () => {
     const hour = 3600000;
     assert.equal(effectiveCounter(8, 5 * hour, 0, 6), 8);
@@ -51,6 +85,215 @@ test('counter decay relaxes slowly, clamps at zero and re-arms after an opening'
     assert.equal(effectiveCounter(8, 60 * hour, 0, 6), 0);
     assert.equal(effectiveCounter(8, 60 * hour, 60 * hour, 6), 8);
     assert.equal(effectiveCounter(8, 60 * hour, 0, 0), 8);
+});
+
+test('research credit window changes the replayed knife counter', async () => {
+    const history = [
+        { ...seed[0], hash: 'credit', sell: 'strk', timestamp: t0 - 7200000, matchedBy: 'close' },
+        { ...seed[0], hash: 'close', timestamp: t0 - 7100000, matchedBy: 'credit' },
+        { ...seed[0], timestamp: t0 - 3600000 }
+    ];
+    const rows = [
+        { ts: t0, eth: 120000000n, strk: null },
+        { ts: t0 + 60000, eth: 120000000n, strk: null }
+    ];
+    const normal = await replay(history, rows, { ...options, knifeMatchCount: 10 });
+    const shorter = await replay(history, rows, { ...options, knifeMatchCount: 1 });
+    assert.equal(normal.events[0].counter, 0);
+    assert.equal(shorter.events[0].counter, 1);
+    assert(shorter.events[0].gapPerMille > normal.events[0].gapPerMille);
+    await assert.rejects(replay(history, rows, { ...options, knifeTxCount: 0 }), /knifeTxCount/);
+});
+
+test('research unmatched window limits the replayed knife counter', async () => {
+    const history = Array.from({ length: 25 }, (_, i) => ({
+        ...seed[0], hash: `open-${i}`, timestamp: t0 - 3600000 + i * 1000
+    }));
+    const rows = [
+        { ts: t0, eth: 150000000n, strk: null },
+        { ts: t0 + 60000, eth: 150000000n, strk: null }
+    ];
+    const normal = await replay(history, rows, { ...options, knifeTxCount: 40 });
+    const shorter = await replay(history, rows, { ...options, knifeTxCount: 20 });
+    assert.equal(normal.events[0].counter, 25);
+    assert.equal(shorter.events[0].counter, 20);
+});
+
+test('higher general buyback floor delays a close without changing the opening gap', async () => {
+    const rows = [
+        { ts: t0, eth: null, strk: 99000000n },
+        { ts: t0 + 60000, eth: null, strk: 95000000n }
+    ];
+    const normal = await replay(seed, rows, options);
+    assert.deepEqual(normal, await replay(seed, rows, { ...options, minBuybackMultiplier: 1 }));
+    const higher = await replay(seed, rows, { ...options, minBuybackMultiplier: 2 });
+    const { minBuybackMultiplier, ...withoutFloor } = options;
+    assert.deepEqual(higher, await replay(seed, rows, withoutFloor));
+    assert.equal(normal.events[0].timestamp, rows[0].ts);
+    assert.equal(higher.events[0].timestamp, rows[1].ts);
+    assert.equal(normal.events[0].close, true);
+    assert.equal(higher.events[0].close, true);
+    const smallPositions = [1, 0].map(i => ({
+        ...seed[0], hash: `small-${i}`, timestamp: t0 - (i + 1) * 3600000,
+        sellAmount: '10000000000000000', buyAmount: wad(10)
+    }));
+    const combinedRows = [
+        { ts: t0, eth: null, strk: 94500000n },
+        { ts: t0 + 60000, eth: null, strk: 90000000n }
+    ];
+    const combined = await replay(smallPositions, combinedRows, options);
+    const higherCombined = await replay(smallPositions, combinedRows, { ...options, minBuybackMultiplier: 2 });
+    assert.equal(combined.events[0].matchedPositions, 2);
+    assert.equal(combined.events[0].timestamp, combinedRows[0].ts);
+    assert.equal(higherCombined.events[0].matchedPositions, 2);
+    assert.equal(higherCombined.events[0].timestamp, combinedRows[1].ts);
+    await assert.rejects(replay(seed, rows, { ...options, minBuybackMultiplier: 0 }), /minBuybackMultiplier/);
+});
+
+test('replay base gap changes both opening and buyback decisions', async () => {
+    const opens = [
+        { ts: t0, eth: 120000000n, strk: null },
+        { ts: t0 + 60000, eth: 120000000n, strk: null }
+    ];
+    const closes = [
+        { ts: t0, eth: null, strk: 99000000n },
+        { ts: t0 + 60000, eth: null, strk: 95000000n }
+    ];
+    const smallOpen = await replay(seed, opens, { ...options, tradeDifference1000: 3 });
+    const largeOpen = await replay(seed, opens, { ...options, tradeDifference1000: 8 });
+    assert.equal(smallOpen.events[0].gapPerMille, 3);
+    assert.equal(largeOpen.events[0].gapPerMille, 8);
+    const smallClose = await replay(seed, closes, { ...options, tradeDifference1000: 3 });
+    const largeClose = await replay(seed, closes, { ...options, tradeDifference1000: 8 });
+    assert.equal(smallClose.events[0].timestamp, closes[0].ts);
+    assert.equal(largeClose.events[0].timestamp, closes[1].ts);
+    await assert.rejects(replay(seed, opens, { ...options, tradeDifference1000: 0 }), /tradeDifference1000/);
+});
+
+test('three-times buyback floor and higher knife cap require longer reversals', async () => {
+    const history = [{ ...seed[0], fallingKnifeCounter: 4 }];
+    const rows = [98500000n, 98000000n, 97000000n].map((strk, i) =>
+        ({ ts: t0 + i * 60000, eth: null, strk }));
+    const variants = [
+        { minBuybackMultiplier: 2, buybackCap: 2 },
+        { minBuybackMultiplier: 3, buybackCap: 3 },
+        { minBuybackMultiplier: 2, buybackCap: 4 }
+    ];
+    for (const [index, variant] of variants.entries()) {
+        const result = await replay(history, rows, { ...options, ...variant });
+        assert.equal(result.events[0].close, true);
+        assert.equal(result.events[0].timestamp, rows[index].ts);
+    }
+});
+
+test('research suite retains current baseline and compares both trend candidates', () => {
+    const cases = comparisonCases('research', 6);
+    assert.equal(cases[0].name, 'current');
+    assert.equal(new Set(cases.map(({ name, ...settings }) => JSON.stringify(settings))).size, cases.length);
+    for (const [days, move] of [[7, 100], [7, 50]]) {
+        const group = cases.filter(c => c.trendDays === days && c.trendMove1000 === move);
+        assert(group.some(c => c.knifeMatchCount === 3));
+        assert(group.some(c => c.knifeTxCount === 20));
+        assert(group.some(c => c.minBuybackMultiplier === 2));
+        assert(group.some(c => c.buybackCap === 3 && c.minBuybackMultiplier === 2));
+    }
+    assert(cases.some(c => c.trendDays === 0));
+});
+
+test('buyback suite compares higher floors and knife caps across trend settings', () => {
+    const cases = comparisonCases('buyback', 6);
+    assert.equal(cases[0].name, 'current');
+    assert.equal(new Set(cases.map(({ name, ...settings }) => JSON.stringify(settings))).size, cases.length);
+    for (const [days, move] of [[7, 50], [7, 70], [7, 100], [10, 50]]) {
+        const group = cases.filter(c => c.trendDays === days && c.trendMove1000 === move);
+        for (const [floor, cap] of [[1, 2], [2, 2], [2, 3], [2, 4], [3, 3], [3, 4]]) {
+            assert(group.some(c => c.minBuybackMultiplier === floor && c.buybackCap === cap));
+        }
+    }
+    assert(cases.some(c => c.trendDays === 7 && c.trendMove1000 === 100 &&
+        c.minBuybackMultiplier === 2 && c.decayHours === 12));
+});
+
+test('tuning suite compares one-factor variants against the previous leader', () => {
+    const cases = comparisonCases('tuning', 6);
+    assert.equal(cases[0].name, 'current');
+    const { name, ...center } = cases.find(c => c.name === '7d / 7% / BB floor 2');
+    assert.equal(center.sellPercent, 1);
+    assert.equal(center.trendMove1000, 70);
+    assert.equal(center.minBuybackMultiplier, 2);
+    const keys = new Set(cases.map(({ name, ...settings }) => JSON.stringify(settings)));
+    assert.equal(keys.size, cases.length);
+    for (const { name: variant, ...settings } of cases.slice(2)) {
+        assert.equal(Object.keys(center).filter(key => center[key] !== settings[key]).length, 1, variant);
+    }
+    assert(cases.some(c => c.trendVolK === 3));
+    assert(cases.some(c => c.trendVolDays === 14));
+    assert(cases.some(c => c.trendMaxMult === 3));
+});
+
+test('tuning2 compares 2% interactions while retaining current and 1% baselines', () => {
+    const cases = comparisonCases('tuning2', 6);
+    assert.equal(cases[0].name, 'current');
+    const reference = cases.find(c => c.name === '1% reference');
+    const { name, ...center } = cases.find(c => c.name === '2% candidate') || cases[0];
+    assert.equal(reference.sellPercent, 1);
+    assert.equal(center.sellPercent, 2);
+    assert.equal(center.minBuybackMultiplier, 2);
+    assert.equal(center.tradeDifference1000, 5);
+    assert.equal(new Set(cases.map(({ name, ...settings }) => JSON.stringify(settings))).size, cases.length);
+    assert(cases.some(c => c.name === 'trend volatility K 2'));
+    assert(cases.some(c => c.name === 'trend volatility 14d'));
+    for (const { name: variant, ...settings } of cases.filter(c =>
+        !['current', '1% reference', '2% candidate'].includes(c.name))) {
+        const differences = Object.keys(center).filter(key => center[key] !== settings[key]).length;
+        assert.equal(differences, variant === 'BB floor 3 / cap 3' ? 2 : 1, variant);
+    }
+});
+
+test('tuning2 deduplicates the current configuration when it is a candidate', () => {
+    const defaults = require('../dist/conts');
+    const { BigNumber } = require('@ethersproject/bignumber');
+    const values = {
+        SELL_PERCENT: BigNumber.from(2), TRADE_DIFFERENCE_1000: BigNumber.from(5),
+        FALLING_KNIFE_STRENGTH: 2, FALLING_KNIFE_BUYBACK_CAP: 2, FALLING_KNIFE_DECAY_HOURS: 4,
+        FALLING_KNIFE_TX_COUNT: 40, FALLING_KNIFE_MATCH_COUNT: 10, BUYBACK_MIN_MULTIPLIER: 2,
+        TREND_GAP_DAYS: 7, TREND_GAP_MOVE_1000: 70, TREND_GAP_VOL_K: 4,
+        TREND_GAP_VOL_DAYS: 30, TREND_GAP_MAX_MULT: 6
+    };
+    const original = Object.fromEntries(Object.keys(values).map(key => [key, defaults[key]]));
+    try {
+        Object.assign(defaults, values);
+        const cases = comparisonCases('tuning2', 6);
+        assert.equal(cases[0].name, 'current');
+        assert(!cases.some(c => c.name === '2% candidate'));
+        assert(cases.some(c => c.name === '1% reference'));
+        assert(cases.some(c => c.name === 'BB floor 1'));
+        defaults.SELL_PERCENT = BigNumber.from(1);
+        assert.equal(comparisonCases('tuning2', 6)[0].sellPercent, 1);
+    } finally { Object.assign(defaults, original); }
+});
+
+test('research CLI saves resolved settings for each seed without matrix exclusions', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-research-'));
+    try {
+        const trades = path.join(dir, 'trades.json'), out = path.join(dir, 'report.json');
+        fs.writeFileSync(trades, JSON.stringify(seed));
+        fs.writeFileSync(path.join(dir, 'quotes-2026-10.csv'),
+            `ts,strkToEth,ethToStrk\n${t0},100000000,100000000\n${t0 + 20000},100000000,100000000\n`);
+        const cli = spawnSync(process.execPath, [
+            path.resolve(__dirname, '..', 'scripts', 'replayQuotes.cjs'),
+            '--suite', 'research', '--workers', '2', '--failure-seeds', '2',
+            '--quotes', dir, '--trades', trades, '--out', out
+        ], { encoding: 'utf8', timeout: 30000 });
+        assert.equal(cli.status, 0, cli.stderr);
+        const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+        assert.deepEqual(report.multiSeed.seeds, [1, 2]);
+        assert.equal(report.results.length, comparisonCases('research', 6).length);
+        assert(report.seedRuns.every(run => run.results.some(r =>
+            r.options.trendDays === 7 && r.options.trendMove1000 === 50 && r.options.minBuybackMultiplier === 2)));
+        assert.equal(report.exclusionHistory, undefined);
+        assert.equal(fs.existsSync(path.join(dir, 'quote-replay-exclusions.jsonl')), false);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('CSV reader combines months, preserves absent directions and rejects invalid rows', () => {
@@ -110,6 +353,142 @@ test('replay matches a new position once, stays causal and never changes the see
     assert.equal(full.newPositionsLeft, 0);
     assert.deepEqual(prefix.events, full.events.filter(t => t.timestamp <= rows[1].ts));
     assert.equal(JSON.stringify(seed), original);
+});
+
+test('failed attempts charge only their fee, leave positions unchanged and obey cooldown', async () => {
+    const rows = [0, 10000, 20000].map(offset => ({
+        ts: t0 + offset, strk: null, eth: 110000000n
+    }));
+    const result = await replay(seed, rows, { ...options, failureRate: 1, failureFee: .5 });
+    assert.equal(result.failures, 2);
+    assert.equal(result.attempts, 2);
+    assert.equal(result.failedFeesSTRK, 1);
+    assert.deepEqual(result.failedEvents.map(e => e.timestamp), [rows[0].ts, rows[2].ts]);
+    assert(Math.abs(result.failedEvents[0].strk - 1999.5) < 1e-9);
+    assert.equal(result.failedEvents[1].strk, 1999);
+    assert.deepEqual(result.failedEvents.map(e => e.pendingFailedFeesSTRK), [.5, 1]);
+    assert.equal(result.pendingFailedFeesSTRK, 1);
+    assert.equal(result.opens, 0);
+    assert.equal(result.closes, 0);
+    assert.equal(result.newPositionsLeft, 0);
+    assert.equal(result.eth, 10);
+    assert.equal(result.strk, 1999);
+    const free = await replay(seed, rows, { ...options, failureRate: 1, failureFee: 0 });
+    assert.equal(free.failures, 2);
+    assert.equal(free.failedFeesSTRK, 0);
+    assert.equal(free.strk, 2000);
+    assert.equal(free.pendingFailedFeesSTRK, 0);
+    await assert.rejects(replay(seed, rows, { ...options, failureRate: 1, failureFee: 2001 }),
+        /Insufficient STRK/);
+});
+
+test('failed fees persist through openings and are cleared only by a successful close', async () => {
+    const rows = [
+        { ts: t0, strk: null, eth: 110000000n },
+        { ts: t0 + 60000, strk: null, eth: 110000000n },
+        { ts: t0 + 120000, strk: null, eth: 114000000n },
+        { ts: t0 + 180000, strk: 100000000n, eth: null }
+    ];
+    const variant = { ...options, failureRate: .5, failureFee: .5, failureSeed: 28 };
+    const beforeClose = await replay(seed, rows.slice(0, 3), variant);
+    const result = await replay(seed, rows, variant);
+    assert.equal(result.failures, 1);
+    assert.equal(beforeClose.opens, 2);
+    assert.equal(beforeClose.pendingFailedFeesSTRK, .5);
+    assert.equal(result.closes, 1);
+    assert.equal(result.events.at(-1).failedFeesIncludedSTRK, .5);
+    assert.equal(result.pendingFailedFeesSTRK, 0);
+    assert.deepEqual(await replay(seed, rows, variant), result);
+    const anotherSeed = await replay(seed, rows, { ...variant, failureSeed: 1 });
+    assert.notDeepEqual(anotherSeed.failedEvents, result.failedEvents);
+    const free = await replay(seed, rows, { ...variant, failureFee: 0 });
+    assert.equal(result.eth, free.eth);
+    assert(Math.abs(free.strk - result.strk - .5) < 1e-9);
+    const noFailures = await replay(seed, rows, { ...variant, failureRate: 0 });
+    assert.equal(noFailures.failures, 0);
+    assert.equal(noFailures.pendingFailedFeesSTRK, 0);
+    const initialDebt = await replay(seed, rows, { ...options, failedFees: wad(1) });
+    assert.equal(initialDebt.events.at(-1).failedFeesIncludedSTRK, 1);
+    assert.equal(initialDebt.pendingFailedFeesSTRK, 0);
+});
+
+test('pending failure fees make a marginal closing quote insufficient', async () => {
+    const rows = [
+        { ts: t0, strk: 98000000n, eth: null },
+        { ts: t0 + 60000, strk: 99000000n, eth: null },
+        { ts: t0 + 120000, strk: 97000000n, eth: null }
+    ];
+    const variant = { ...options, failureRate: .5, failureSeed: 28 };
+    const charged = await replay(seed, rows, { ...variant, failureFee: 5 });
+    const free = await replay(seed, rows, { ...variant, failureFee: 0 });
+    assert.equal(charged.failures, 1);
+    assert.equal(free.failures, 1);
+    assert.equal(free.events[0].timestamp, rows[1].ts);
+    assert.equal(charged.events[0].timestamp, rows[2].ts);
+    assert.equal(charged.events[0].failedFeesIncludedSTRK, 5);
+    assert.equal(charged.pendingFailedFeesSTRK, 0);
+});
+
+test('suppressing replay diagnostics does not change trade outcomes', async () => {
+    const rows = [
+        { ts: t0, strk: 110200000n, eth: 110000000n },
+        { ts: t0 + 60000, strk: 107000000n, eth: 106800000n },
+        { ts: t0 + 120000, strk: 100000000n, eth: 100000000n },
+        { ts: t0 + 180000, strk: 120000000n, eth: 119800000n }
+    ];
+    for (const variant of [options, { ...options, sellPercent: 10, trendDays: 7, trendMove1000: 50 }]) {
+        const verbose = await replay(seed, rows, variant, undefined, undefined, false);
+        const quiet = await replay(seed, rows, variant);
+        assert.deepEqual(quiet, verbose);
+    }
+    const smallPositions = [1, 0].map(i => ({
+        ...seed[0], hash: `small-${i}`, timestamp: t0 - (i + 1) * 3600000,
+        sellAmount: '10000000000000000', buyAmount: wad(10)
+    }));
+    const closeRows = [
+        { ts: t0, strk: 92000000n, eth: null },
+        { ts: t0 + 60000, strk: 92000000n, eth: null }
+    ];
+    const verboseClose = await replay(smallPositions, closeRows, options, undefined, undefined, false);
+    assert.equal(verboseClose.events[0].matchedPositions, 2);
+    assert.deepEqual(await replay(smallPositions, closeRows, options), verboseClose);
+
+    const zeroBuy = [
+        { ts: t0, strk: 10n ** 30n, eth: null },
+        { ts: t0 + 60000, strk: 10n ** 30n, eth: null }
+    ];
+    await assert.rejects(replay(seed, zeroBuy, options, undefined, undefined, false), /division-by-zero/i);
+    await assert.rejects(replay(seed, zeroBuy, options), /division-by-zero/i);
+});
+
+test('trend move variants change opening decisions without using future trades', async () => {
+    const day = 86400000;
+    const history = [
+        { days: 16, ratio: 1000 },
+        { days: 3, ratio: 900 },
+        { days: 2, ratio: 1100 },
+        { days: 1, ratio: 1050 }
+    ].map(({ days, ratio }, index) => ({
+        ...seed[0], hash: `old-${index}`, timestamp: t0 - days * day,
+        buyAmount: wad(ratio), matchedBy: 'archived'
+    }));
+    const rows = [
+        { ts: t0, eth: 106000000n, strk: null },
+        { ts: t0 + 60000, eth: 106000000n, strk: null }
+    ];
+    const loose = await replay(history, rows, { ...options, sellPercent: 10, trendDays: 14, trendMove1000: 100 });
+    const tight = await replay(history, rows, { ...options, sellPercent: 10, trendDays: 14, trendMove1000: 50 });
+    assert.equal(loose.opens, 1);
+    assert.equal(tight.opens, 0);
+    const noVolatility = await replay(history, rows, { ...options, sellPercent: 10, trendDays: 14, trendMove1000: 50, trendVolK: 0 });
+    const capped = await replay(history, rows, { ...options, sellPercent: 10, trendDays: 14, trendMove1000: 50, trendMaxMult: 1 });
+    assert.equal(noVolatility.opens, 1);
+    assert.equal(capped.opens, 1);
+    assert.equal(capped.options.trendMaxMult, 1);
+    await assert.rejects(replay(history, rows, { ...options, trendVolDays: 0 }), /trendVolDays/);
+    const future = { ...history[0], hash: 'future', timestamp: t0 + day, buyAmount: wad(2000) };
+    const withFuture = await replay([...history, future], rows, { ...options, sellPercent: 10, trendDays: 14, trendMove1000: 50 });
+    assert.deepEqual(withFuture.events, tight.events);
 });
 
 test('CLI rejects unknown flags and missing values', () => {
@@ -182,11 +561,11 @@ test('best and worst vs hold track every sampled balance including the initial z
     }
 });
 
-test('ranking defaults to peak descending and preserves the current baseline after reordering', () => {
+test('ranking defaults to rating descending and preserves the current baseline after reordering', () => {
     const results = [
-        { name: 'current', excessETH: 1, bestVsHoldPercent: 0.123441, worstVsHoldPercent: -2, vsHoldPercent: 1 },
-        { name: 'winner', excessETH: 3, bestVsHoldPercent: 0.123449, worstVsHoldPercent: -3, vsHoldPercent: 3 },
-        { name: 'tied', excessETH: 2, bestVsHoldPercent: 0.123449, worstVsHoldPercent: -1, vsHoldPercent: 2 }
+        { name: 'current', rating: 10, excessETH: 1, bestVsHoldPercent: 0.123441, worstVsHoldPercent: -2, vsHoldPercent: 1 },
+        { name: 'winner', rating: 20, excessETH: 3, bestVsHoldPercent: 0.123449, worstVsHoldPercent: -3, vsHoldPercent: 3 },
+        { name: 'tied', rating: 20, excessETH: 2, bestVsHoldPercent: 0.123449, worstVsHoldPercent: -1, vsHoldPercent: 2 }
     ];
     const original = structuredClone(results);
     const ranked = sortResults(results);
@@ -217,22 +596,158 @@ test('extended suite covers independent settings and combinations without duplic
 
 test('matrix suite covers the complete Cartesian product, with current settings first', () => {
     const cases = comparisonCases('matrix', 6);
-    assert.equal(cases.length, 96);
+    const defaults = require('../dist/conts');
+    const buybackCap = defaults.FALLING_KNIFE_BUYBACK_CAP;
+    assert.equal(cases.length, 195);
     assert.deepEqual(cases[0], {
-        name: 'current', knifeStrength: 2, buybackCap: 1, sellPercent: 3, decayHours: 4
+        name: `knife 2 / BB ${buybackCap} / size 3% / decay 4h(c)`, knifeStrength: 2, buybackCap, sellPercent: 3, decayHours: 4
     });
-    const key = c => [c.knifeStrength, c.buybackCap, c.sellPercent, c.decayHours].join('|');
+    const key = c => [c.knifeStrength, c.buybackCap, c.sellPercent, c.decayHours,
+        c.trendDays ?? defaults.TREND_GAP_DAYS, c.trendMove1000 ?? defaults.TREND_GAP_MOVE_1000].join('|');
     const keys = new Set(cases.map(key));
     assert.equal(keys.size, cases.length);
     assert.equal(new Set(cases.map(c => c.name)).size, cases.length);
     for (const knifeStrength of [2, 1])
         for (const buybackCap of [2, 1])
-            for (const sellPercent of [3, 5, 10])
+            for (const sellPercent of [1, 2, 3, 4, 5, 10])
                 for (const decayHours of [0, 0.5, 1, 2, 4, 6, 12, 24])
                     assert(keys.has(key({ knifeStrength, buybackCap, sellPercent, decayHours })));
     const custom = comparisonCases('matrix', 3);
-    assert.equal(custom.length, 108);
-    assert.equal(custom.filter(c => c.decayHours === 3).length, 12);
+    assert.equal(custom.length, 219);
+    assert.equal(custom.filter(c => c.decayHours === 3).length, 25);
+    assert(cases.some(c => c.trendDays === 7 && c.trendMove1000 === 50 && c.decayHours === 12));
+});
+
+test('shortlist preserves current, ties, upside tradeoffs and untested settings', () => {
+    const cases = comparisonCases('matrix', 6).slice(0, 6);
+    const result = (candidate, value, peak = value) => ({ options: candidate,
+        vsHoldPercent: value, worstVsHoldPercent: value, minValueETH: value, maxValueETH: peak, minEth: value });
+    const report = { constants: require('../dist/conts'), results: [
+        result(cases[0], 1), result(cases[1], 2), result(cases[2], 1),
+        result(cases[3], 2), result(cases[4], 0, 9)
+    ] };
+    const selected = shortlistCases(cases, report);
+    assert.deepEqual(selected.cases, [cases[0], cases[1], cases[3], cases[4], cases[5]]);
+    assert.deepEqual(selected.excluded, [{ name: cases[2].name, dominatedBy: cases[1].name }]);
+    assert.deepEqual(selected.untested, [cases[5].name]);
+    const outsideMatrix = { ...cases[0], knifeStrength: 99 };
+    const unrelated = shortlistCases(cases.slice(0, 2), { constants: report.constants, results: [
+        result(cases[0], 1), result(cases[1], 1), result(outsideMatrix, 10)
+    ] });
+    assert.deepEqual(unrelated.cases, cases.slice(0, 2));
+    assert.throws(() => shortlistCases(cases, { constants: report.constants, results: [report.results[0], report.results[0]] }), /duplicate/);
+    assert.throws(() => shortlistCases(cases, { constants: report.constants, results: [{ ...report.results[0], minValueETH: null }] }), /finite metrics/);
+    assert.throws(() => shortlistCases(cases, { constants: report.constants, results: [{ ...report.results[0], options: {} }] }), /invalid matrix settings/);
+    assert.throws(() => shortlistCases(cases, { results: [] }), /nonempty/);
+    const oldFloor = { ...report.constants, BUYBACK_MIN_MULTIPLIER: 1 };
+    assert.equal(shortlistCases(cases, { ...report, constants: oldFloor }).untested.length, cases.length);
+    const { BUYBACK_MIN_MULTIPLIER, ...legacyConstants } = report.constants;
+    assert.equal(shortlistCases(cases, { ...report, constants: legacyConstants }).untested.length, cases.length);
+    const oldGap = { ...report.constants, TRADE_DIFFERENCE_1000: 6 };
+    assert.equal(shortlistCases(cases, { ...report, constants: oldGap }).untested.length, cases.length);
+});
+
+test('matrix CLI shortlists a previous report and records exclusions', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-shortlist-'));
+    try {
+        const trades = path.join(dir, 'trades.json');
+        const prior = path.join(dir, 'prior.json');
+        const out = path.join(dir, 'report.json');
+        fs.writeFileSync(trades, JSON.stringify(seed));
+        fs.writeFileSync(path.join(dir, 'quotes-2026-10.csv'),
+            `ts,strkToEth,ethToStrk\n${t0},100000000,100000000\n${t0 + 20000},100000000,100000000\n`);
+        const cases = comparisonCases('matrix', 6);
+        const results = cases.map((candidate, i) => {
+            const value = i === 1 ? 10 : 0;
+            return { options: candidate, vsHoldPercent: value, worstVsHoldPercent: value,
+                minValueETH: value, maxValueETH: value, minEth: value };
+        });
+        const defaults = require('../dist/conts');
+        fs.writeFileSync(prior, JSON.stringify({ start: new Date(t0 - 20000).toISOString(), end: new Date(t0).toISOString(),
+            constants: { TREND_GAP_DAYS: defaults.TREND_GAP_DAYS, TREND_GAP_MOVE_1000: defaults.TREND_GAP_MOVE_1000,
+                BUYBACK_MIN_MULTIPLIER: defaults.BUYBACK_MIN_MULTIPLIER, TRADE_DIFFERENCE_1000: defaults.TRADE_DIFFERENCE_1000 }, results }));
+        const script = path.resolve(__dirname, '..', 'scripts', 'replayQuotes.cjs');
+        const run = extra => spawnSync(process.execPath, [
+            script, '--workers', '1', '--quotes', dir, '--trades', trades, ...extra
+        ], { encoding: 'utf8', timeout: 30000 });
+        const cli = run(['--suite', 'matrix', '--shortlist', prior, '--out', out]);
+        assert.equal(cli.status, 0, cli.stderr);
+        const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+        assert.deepEqual(report.results.map(r => r.name), cases.slice(0, 2).map(c => c.name));
+        assert.equal(report.shortlist.totalCases, cases.length);
+        assert.equal(report.shortlist.excluded.length, cases.length - 2);
+        assert.deepEqual(report.shortlist.untested, []);
+        assert.equal(report.shortlist.source, prior);
+        assert.match(cli.stderr, new RegExp(`Shortlist: 2/${cases.length} cases retained`));
+        assert.match(cli.stderr, /different failure assumptions/);
+        assert.match(cli.stderr, /not an untouched forward test/);
+        const invalid = run(['--suite', 'basic', '--shortlist', prior]);
+        assert.equal(invalid.status, 1);
+        assert.match(invalid.stderr, /--shortlist requires --suite matrix/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('exclusion history requires material dominance and restores re-evaluated cases', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-exclusions-'));
+    try {
+        const file = path.join(dir, 'exclusions.jsonl');
+        const cases = comparisonCases('matrix', 6).slice(0, 3);
+        const defaults = require('../dist/conts');
+        const result = (candidate, value) => ({ name: candidate.name, options: candidate,
+            vsHoldPercent: value, worstVsHoldPercent: value, minValueETH: value, maxValueETH: value, minEth: value });
+        const low = result(cases[1], 1), high = result(cases[2], 3);
+        assert(materialDominator(low, high));
+        assert(!materialDominator(low, { ...high, maxValueETH: 0 }));
+        assert(!materialDominator(low, { ...low, vsHoldPercent: 1.05, worstVsHoldPercent: 1.05 }));
+        const source = { start: new Date(t0).toISOString(), end: new Date(t0 + 1000).toISOString() };
+        assert.equal(updateExclusions(file, 'context-a', [high, result(cases[0], 0), low], defaults, source), 1);
+        assert.equal(readExclusions(file, 'context-a').size, 1);
+        assert.equal(readExclusions(file, 'context-b').size, 0);
+        assert.equal(updateExclusions(file, 'context-a', [result(cases[0], 0), result(cases[1], 4), result(cases[2], 4)], defaults, source), 1);
+        assert.equal(readExclusions(file, 'context-a').size, 0);
+        const events = fs.readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        assert.deepEqual(events.map(event => event.excluded), [true, false]);
+        assert.equal(events[0].evidence.name, high.name);
+        fs.appendFileSync(file, '{');
+        assert.throws(() => readExclusions(file, 'context-a'), /Incomplete exclusion history/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('matrix CLI applies automatic exclusions and full-matrix reconsiders them', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-auto-exclusions-'));
+    try {
+        const trades = path.join(dir, 'trades.json');
+        const file = path.join(dir, 'quote-replay-exclusions.jsonl');
+        fs.writeFileSync(trades, JSON.stringify(seed));
+        fs.writeFileSync(path.join(dir, 'quotes-2026-10.csv'),
+            `ts,strkToEth,ethToStrk\n${t0},100000000,100000000\n${t0 + 20000},100000000,100000000\n`);
+        const cases = comparisonCases('matrix', 6);
+        const defaults = require('../dist/conts');
+        const settings = { ...cases[1], trendDays: defaults.TREND_GAP_DAYS, trendMove1000: defaults.TREND_GAP_MOVE_1000,
+            minBuybackMultiplier: defaults.BUYBACK_MIN_MULTIPLIER, tradeDifference1000: defaults.TRADE_DIFFERENCE_1000.toNumber() };
+        const common = { gas: .23, slippage: .003, fillLoss: 0, cooldown: 20, failedFees: '0',
+            failureRate: .0196, failureFee: .13072127475364322, failureSeed: 1 };
+        const context = exclusionContext(common, require('../dist/conts'));
+        assert.notEqual(context, exclusionContext({ ...common, failureRate: 0 }, require('../dist/conts')));
+        assert.notEqual(context, exclusionContext({ ...common, failureSeed: 2 }, require('../dist/conts')));
+        fs.writeFileSync(file, JSON.stringify({ version: 1, context, excluded: true, settings,
+            sourceEnd: new Date(t0).toISOString() }) + '\n');
+        const script = path.resolve(__dirname, '..', 'scripts', 'replayQuotes.cjs');
+        const run = extra => spawnSync(process.execPath, [
+            script, '--suite', 'matrix', '--workers', '1', '--quotes', dir, '--trades', trades, ...extra
+        ], { encoding: 'utf8', timeout: 30000 });
+        const first = run([]);
+        assert.equal(first.status, 0, first.stderr);
+        assert.match(first.stderr, /1 cases skipped/);
+        assert.match(first.stderr, /not an untouched forward test/);
+        const full = run(['--full-matrix']);
+        assert.equal(full.status, 0, full.stderr);
+        assert.match(full.stderr, /0 cases skipped/);
+        assert.equal(readExclusions(file, context).size, 0);
+        const next = run([]);
+        assert.equal(next.status, 0, next.stderr);
+        assert.match(next.stderr, /0 cases skipped/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('worker pool matches sequential results, preserves order and leaves inputs unchanged', async () => {
@@ -252,6 +767,60 @@ test('worker pool matches sequential results, preserves order and leaves inputs 
     assert.deepEqual({ seed, rows, options, cases }, original);
     assert.deepEqual(await runCases(seed, rows, options, cases.slice(0, 2), 8), serial.slice(0, 2));
     assert.deepEqual(await runCases(seed, rows, options, [], 2), []);
+});
+
+test('seeded failures produce identical worker and sequential results', async () => {
+    const rows = [
+        { ts: t0, strk: null, eth: 110000000n },
+        { ts: t0 + 60000, strk: null, eth: 110000000n },
+        { ts: t0 + 120000, strk: 100000000n, eth: null }
+    ];
+    const cases = comparisonCases('basic', 6);
+    const variant = { ...options, failureRate: .5, failureFee: .5, failureSeed: 28 };
+    const serial = await runCases(seed, rows, variant, cases, 1);
+    assert(serial.some(r => r.failures > 0));
+    assert.deepEqual(await runCases(seed, rows, variant, cases, 2), serial);
+});
+
+test('reused workers produce the same results and wallet values as separate seed runs', async () => {
+    const rows = [
+        { ts: t0, strk: null, eth: 110000000n },
+        { ts: t0 + 60000, strk: null, eth: 110000000n },
+        { ts: t0 + 120000, strk: 100000000n, eth: null }
+    ];
+    const cases = comparisonCases('basic', 6);
+    const variant = { ...options, failureRate: .5, failureFee: .5 };
+    const seeds = [28, 1];
+    const shared = new SharedArrayBuffer(cases.length * rows.length * 8);
+    const actual = [];
+    await runSeedCases(seed, rows, variant, cases, 2, () => {}, shared, undefined, seeds,
+        (number, results) => actual.push({ number, results, values: [...new Float64Array(shared)] }));
+    for (const [index, number] of seeds.entries()) {
+        const values = new SharedArrayBuffer(cases.length * rows.length * 8);
+        const expected = await runCases(seed, rows, { ...variant, failureSeed: number }, cases, 1, () => {}, values);
+        assert.deepEqual(actual[index], { number, results: expected, values: [...new Float64Array(values)] });
+    }
+    await assert.rejects(runSeedCases(seed, rows, variant, cases, 2, () => {}, shared, undefined, seeds,
+        () => { throw new Error('rating failed'); }), /rating failed/);
+});
+
+test('worker and sequential runs collect identical wallet values for rating', async () => {
+    const rows = [
+        { ts: t0, strk: 110200000n, eth: 110000000n },
+        { ts: t0 + 60000, strk: 107000000n, eth: 106800000n },
+        { ts: t0 + 120000, strk: 100000000n, eth: 100000000n }
+    ];
+    const cases = comparisonCases('basic', 6);
+    const serialValues = new SharedArrayBuffer(cases.length * rows.length * 8);
+    const workerValues = new SharedArrayBuffer(cases.length * rows.length * 8);
+    const marks = new SharedArrayBuffer(rows.length * 8);
+    new Float64Array(marks).set([1101, 1069, 1000]);
+    const serial = await runCases(seed, rows, options, cases, 1, () => {}, serialValues);
+    const parallel = await runCases(seed, rows, options, cases, 2, () => {}, workerValues, marks);
+    assert.deepEqual(parallel, serial);
+    assert.deepEqual([...new Float64Array(workerValues)], [...new Float64Array(serialValues)]);
+    const { rateCases } = require('../scripts/replayRatings.cjs');
+    assert.deepEqual(rateCases(rows, cases.length, workerValues), rateCases(rows, cases.length, serialValues));
 });
 
 test('worker pool rejects invalid worker counts and propagates replay and scheduling failures', async () => {
@@ -280,19 +849,27 @@ test('matrix CLI writes a complete ordered report and deduplicates configured op
         assert.equal(cli.error, undefined);
         assert.equal(cli.status, 0, cli.stderr);
         const report = JSON.parse(fs.readFileSync(out, 'utf8'));
-        assert.equal(report.results.length, 64);
-        assert.equal(report.results[0].name, 'current');
+        assert.equal(report.assumptions.failureRate, .0196);
+        assert.equal(report.assumptions.failureFee, .13072127475364322);
+        assert.equal(report.assumptions.failureSeed, 1);
+        assert.equal(report.results.length, 163);
+        assert.equal(report.results[0].name, `knife 2 / BB ${require('../dist/conts').FALLING_KNIFE_BUYBACK_CAP} / size 5% / decay 4h(c)`);
         assert.equal(report.results[0].options.sellPercent, 5);
         assert.equal(report.results[0].options.decayHours, 4);
         const settings = report.results.map(r => [
-            r.options.knifeStrength, r.options.buybackCap, r.options.sellPercent, r.options.decayHours
+            r.options.knifeStrength, r.options.buybackCap, r.options.sellPercent, r.options.decayHours,
+            r.options.trendDays, r.options.trendMove1000
         ].join('|'));
-        assert.equal(new Set(settings).size, 64);
+        assert.equal(new Set(settings).size, 163);
         assert(report.results.every(r => r.events.length === 0 && r.excessETH === 0));
         assert(report.results.every(r => r.bestVsHoldPercent === 0 && r.deltaVsCurrentETH === 0));
-        assert.deepEqual(report.sorting, { column: 'bestVsHold', order: 'desc' });
+        assert.deepEqual(report.sorting, { column: 'rating', order: 'desc' });
+        assert(report.results.every(r => r.rating === 50 && r.riskRating === 50 && r.potentialRating === 50));
+        assert.match(cli.stdout, /rating/);
+        assert.doesNotMatch(cli.stdout, /deltaVsRealETH|deltaVsCurrentETH/);
         assert.match(cli.stdout, /bestVsHold/);
         assert.match(cli.stdout, /o\/c\/n/);
+        assert.match(cli.stdout, /\bfail\b/);
         assert.match(cli.stdout, /0\/0\/0/);
         assert.match(cli.stdout, /0\.0000% \(0\.00h\)/);
         assert.doesNotMatch(cli.stdout, /\b(opens|closes|newPositionsLeft|excessETH)\b/);
@@ -320,12 +897,12 @@ test('CLI applies selected sorting to the report and rejects invalid sort option
             assert.equal(cli.error, undefined);
             assert.equal(cli.status, 0, cli.stderr);
             const { results, sorting } = JSON.parse(fs.readFileSync(out, 'utf8'));
-            const key = index === 0 ? 'bestVsHoldPercent' : 'excessETH';
+            const key = index === 0 ? 'rating' : 'excessETH';
             assert(results.some(r => r[key] !== results[0][key]));
             assert(results.every((r, i) => i === 0 || (index === 0
                 ? results[i - 1][key] >= r[key] : results[i - 1][key] <= r[key])));
             assert.deepEqual(sorting, index === 0
-                ? { column: 'bestVsHold', order: 'desc' } : { column: 'excessETH', order: 'asc' });
+                ? { column: 'rating', order: 'desc' } : { column: 'excessETH', order: 'asc' });
             const baseline = results.find(r => r.name === 'current');
             assert(results.every(r => r.deltaVsCurrentETH === r.excessETH - baseline.excessETH));
             for (const r of results) {
@@ -340,6 +917,65 @@ test('CLI applies selected sorting to the report and rejects invalid sort option
             const cli = run(extra);
             assert.equal(cli.status, 1);
             assert.match(cli.stderr, /--sort-(by|order) must be/);
+        }
+        for (const extra of [['--failure-rate', '1.1'], ['--failure-fee-strk', '-1'],
+            ['--failure-seed', '1.5'], ['--failure-seed', '4294967296']]) {
+            const cli = run(extra);
+            assert.equal(cli.status, 1);
+            assert.match(cli.stderr, /--failure-/);
+        }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('multi-seed CLI preserves each seed and reports exact means and downside without modifying exclusions', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-seeds-'));
+    try {
+        const trades = path.join(dir, 'trades.json');
+        fs.writeFileSync(trades, JSON.stringify(seed));
+        fs.writeFileSync(path.join(dir, 'quotes-2026-10.csv'),
+            `ts,strkToEth,ethToStrk\n${t0},,110000000\n${t0 + 60000},,110000000\n${t0 + 120000},100000000,\n`);
+        const script = path.resolve(__dirname, '..', 'scripts', 'replayQuotes.cjs');
+        const run = extra => spawnSync(process.execPath, [
+            script, '--workers', '2', '--quotes', dir, '--trades', trades,
+            '--failure-rate', '.5', '--failure-fee-strk', '.5', ...extra
+        ], { encoding: 'utf8', timeout: 30000 });
+        const out = path.join(dir, 'combined.json');
+        const combined = run(['--failure-seed', '28', '--failure-seeds', '2', '--out', out]);
+        assert.equal(combined.status, 0, combined.stderr);
+        assert.match(combined.stdout, /finalRange/);
+        assert.match(combined.stdout, /worstSeed/);
+        const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+        assert.deepEqual(report.multiSeed.seeds, [28, 29]);
+        for (const [index, number] of report.multiSeed.seeds.entries()) {
+            const singlePath = path.join(dir, `single-${number}.json`);
+            const single = run(['--failure-seed', String(number), '--out', singlePath]);
+            assert.equal(single.status, 0, single.stderr);
+            const singleReport = JSON.parse(fs.readFileSync(singlePath, 'utf8'));
+            for (const result of report.seedRuns[index].results) {
+                const match = singleReport.results.find(r => r.name === result.name);
+                for (const field of ['events', 'failedEvents', 'rating', 'vsHoldPercent', 'worstVsHoldPercent'])
+                    assert.deepEqual(result[field], match[field]);
+            }
+        }
+        for (const result of report.results) {
+            const samples = report.seedRuns.map(run => run.results.find(r => r.name === result.name));
+            for (const field of ['rating', 'riskRating', 'vsHoldPercent', 'worstVsHoldPercent', 'opens', 'failures'])
+                assert.equal(result[field], (samples[0][field] + samples[1][field]) / 2);
+            assert.equal(result.minFinalVsHoldPercent, Math.min(...samples.map(r => r.vsHoldPercent)));
+            assert.equal(result.maxFinalVsHoldPercent, Math.max(...samples.map(r => r.vsHoldPercent)));
+            assert.equal(result.worstSeedVsHoldPercent, Math.min(...samples.map(r => r.worstVsHoldPercent)));
+            assert.equal(result.options.failureSeed, undefined);
+        }
+        const matrix = run(['--suite', 'matrix', '--failure-seeds', '2']);
+        assert.equal(matrix.status, 0, matrix.stderr);
+        assert.match(matrix.stderr, /single-seed exclusion history is not used or updated/);
+        assert.equal(fs.existsSync(path.join(dir, 'quote-replay-exclusions.jsonl')), false);
+        for (const extra of [['--failure-seeds', '0'], ['--failure-seeds', '1.5'],
+            ['--failure-seeds', '1001'], ['--failure-seed', '4294967295', '--failure-seeds', '2'],
+            ['--failure-seeds', '2', '--shortlist', out]]) {
+            const invalid = run(extra);
+            assert.equal(invalid.status, 1);
+            assert.match(invalid.stderr, /--failure-seeds/);
         }
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

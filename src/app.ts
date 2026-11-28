@@ -12,6 +12,7 @@ import { MAX_GAS_FEES, MIN_SEL_AMOUNT_ETH, MIN_SEL_AMOUNT_STRK, SELL_PERCENT, TA
 import { QuoteData, TxData } from './types';
 import { notifyRunSucceeded, restartEthernetAdapterIfNetworkIssue } from './ethernet';
 import { flushQuoteLog } from './quoteLog';
+import { logStartup } from './startupLog';
 
 const useTestnet = process.env.USE_TESTNET === 'true'
 const chainId = useTestnet ? constants.StarknetChainId.SN_SEPOLIA : constants.StarknetChainId.SN_MAIN
@@ -159,6 +160,7 @@ async function loop() {
     setTimeout(() => loop(), 10000)
 }
 
+logStartup()
 loop()
 
 process.on('uncaughtException', function (err) {

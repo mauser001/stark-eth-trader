@@ -10,6 +10,7 @@
     "prod": "npm run build && node --env-file=prod.env dist/app.js",
     "report-prod": "npm run build && node --env-file=prod.env dist/reporting.js",
     "replay-quotes-prod": "npm run build && node --env-file=prod.env scripts/replayQuotes.cjs",
+    "failed-trade-stats-prod": "npm run build && node --env-file=prod.env dist/failedTradeStats.js",
     "extract-prod": "npm run build && node --env-file=prod.env dist/extractMatched.js",
     "backfill-aggregate-prod": "npm run build && node --env-file=prod.env dist/backfillAggregate.js",
     "add-transfer-prod": "npm run build && node --env-file=prod.env dist/addTransfer.js",

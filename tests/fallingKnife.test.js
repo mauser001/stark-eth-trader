@@ -58,13 +58,15 @@ test('initial and archived closing records do not reset decay; missing opening t
     assert.deepEqual(getFallingKnife([], 100 * hour), { counter: 0 });
 });
 
-test('BB 1 keeps base buyback targets for existing stored counters regardless of decay', () => {
+test('buyback targets retain stored counters regardless of decay and honor the floor', () => {
     const trades = [
         { ...opening('a', hour), fallingKnifeCounter: 20 },
         opening('b', 2 * hour)
     ];
-    assert.equal(getMatchTradeDifference(trades).toNumber(), 5);
+    assert.equal(getMatchTradeDifference(trades).toNumber(), 10);
+    assert.equal(getMatchTradeDifference([trades[1]]).toNumber(), 5);
+    assert.equal(getMatchTradeDifference([trades[1]], 2).toNumber(), 10);
     getFallingKnife(trades, 100 * hour);
     assert.equal(trades[0].fallingKnifeCounter, 20);
-    assert.equal(getMatchTradeDifference(trades).toNumber(), 5);
+    assert.equal(getMatchTradeDifference(trades).toNumber(), 10);
 });
