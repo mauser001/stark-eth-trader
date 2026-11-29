@@ -95,6 +95,9 @@ undated trades. Missing receipts or out-of-order results are errors.
 
 ### Offline quote replay
 
+See [the replay experiment log](docs/replay-experiments.md) for historical
+results, caveats, and priorities for future retesting.
+
 Compare the current falling-knife settings (four-hour decay) with a candidate that subtracts one
 counter point per six hours since the last opening. Each new opening resets the
 decay clock; closing credits remain unchanged. This command never connects to the
