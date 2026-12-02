@@ -82,6 +82,13 @@ body {
   filter: brightness(1.1);
 }
 
+.login-box button.secondary {
+  margin-top: 10px;
+  background: transparent;
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+}
+
 .error {
   color: var(--red);
   min-height: 18px;

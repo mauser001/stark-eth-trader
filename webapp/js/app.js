@@ -1,6 +1,6 @@
 // Bump APP_VERSION and the ?v= query param on the app.js script tag in index.html whenever this
 // file changes, so browsers don't keep serving a stale cached copy.
-const APP_VERSION = '10';
+const APP_VERSION = '11';
 
 const STORAGE_KEY = 'trader_viewer_password';
 const LAST_HASH_KEY = 'trader_last_trade_hash';
@@ -43,10 +43,18 @@ async function fetchData(password) {
 
 function showDashboard() {
     document.getElementById('login-overlay').classList.add('hidden');
+    document.getElementById('load-error-overlay').classList.add('hidden');
     document.getElementById('dashboard').classList.remove('hidden');
 }
 
+function showLoadError() {
+    document.getElementById('login-overlay').classList.add('hidden');
+    document.getElementById('dashboard').classList.add('hidden');
+    document.getElementById('load-error-overlay').classList.remove('hidden');
+}
+
 function showLogin(message) {
+    document.getElementById('load-error-overlay').classList.add('hidden');
     document.getElementById('dashboard').classList.add('hidden');
     document.getElementById('login-overlay').classList.remove('hidden');
     document.getElementById('login-error').textContent = message || '';
@@ -295,16 +303,39 @@ async function init() {
     removeLegacyServiceWorker();
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored) {
-        try {
-            await tryLoad(stored);
-            setInterval(pollForNewTrade, POLL_INTERVAL_MS);
-            return;
-        } catch (e) {
-            localStorage.removeItem(STORAGE_KEY);
-        }
+        await loadStored(stored);
+        return;
     }
     showLogin();
 }
+
+let pollStarted = false;
+
+// the stored password is only dropped when the server rejects it (401), never on network/server errors
+async function loadStored(stored) {
+    try {
+        await tryLoad(stored);
+        if (!pollStarted) {
+            pollStarted = true;
+            setInterval(pollForNewTrade, POLL_INTERVAL_MS);
+        }
+    } catch (e) {
+        if (e.status === 401) {
+            localStorage.removeItem(STORAGE_KEY);
+            showLogin();
+        } else {
+            showLoadError();
+        }
+    }
+}
+
+document.getElementById('retry-button').addEventListener('click', () => {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored) loadStored(stored);
+    else showLogin();
+});
+
+document.getElementById('show-login-button').addEventListener('click', () => showLogin());
 
 document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -312,9 +343,12 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
     try {
         await tryLoad(password);
         localStorage.setItem(STORAGE_KEY, password);
-        setInterval(pollForNewTrade, POLL_INTERVAL_MS);
+        if (!pollStarted) {
+            pollStarted = true;
+            setInterval(pollForNewTrade, POLL_INTERVAL_MS);
+        }
     } catch (err) {
-        showLogin('Wrong password, try again.');
+        showLogin(err.status === 401 ? 'Wrong password, try again.' : 'Could not reach the server, try again.');
     }
 });
 

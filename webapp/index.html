@@ -22,6 +22,15 @@
         </form>
     </div>
 
+    <div id="load-error-overlay" class="overlay hidden">
+        <div class="login-box">
+            <h1>Data could not be loaded</h1>
+            <p>The server could not be reached. Check your connection and try again.</p>
+            <button id="retry-button" type="button">Retry</button>
+            <button id="show-login-button" type="button" class="secondary">Show login</button>
+        </div>
+    </div>
+
     <div id="dashboard" class="hidden">
         <header>
             <h1>Trader Dashboard</h1>
@@ -80,7 +89,7 @@
     </div>
 
     <script src="js/chart.min.js"></script>
-    <script src="js/app.js?v=10"></script>
+    <script src="js/app.js?v=11"></script>
 </body>
 
 </html>
