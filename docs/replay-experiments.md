@@ -262,9 +262,86 @@ Both the starting state and period differ, so the change in ranking cannot be
 attributed solely to pre-gap quotes. This overlapping, in-sample comparison
 does not validate a new live setting.
 
+### 2026-12-05 — Forward period and October round trip
+
+The actual bot closed an ETH sale from **2026-10-17 14:23:37.861 UTC** on
+**2026-12-05 05:11:21.181 UTC**. The opening sold 0.01957487 ETH and the
+close received 0.01987843 ETH, a 0.00030356 ETH difference. This is not a
+complete net-profit calculation: the close also spent more STRK than the
+opening received, and fees and the value of remaining inventory matter.
+
+The preselected forward comparison starts at the first quote after the prior
+cutoff, **2026-12-03 20:35:10.568 UTC**, and ends **2026-12-05 08:18:35.863
+UTC**. It contains 11,975 quotes, no gaps over 60 seconds and 51 missing
+ETH-direction quotes. Each run seeds the actual earlier trade history and
+wallet; in particular, the October 17 position is open at this starting
+point. Subsequent simulated trades and inventory are strategy-specific.
+
+| Configuration | Vs hold | Worst vs hold | Min ETH | Opens / closes / new positions left | Higher-cost vs hold | Observed-gas stress vs hold |
+|---|---:|---:|---:|---:|---:|---:|
+| Current | **+1.1174%** | -0.0922% | 0.5412 | 45.3 / 49.4 / 3.9 | +0.9542% | +0.9645% |
+| Current + knife 3 | +1.0601% | -0.0298% | 0.5625 | 41.9 / 45.9 / 4.0 | +0.9021% | +0.8774% |
+| Current + 0.6% gap | +1.0200% | -0.0525% | 0.5489 | 41.6 / 44.7 / 4.9 | +0.9816% | +0.9194% |
+| Current + 8% trend | +1.1174% | -0.0922% | 0.5412 | 45.3 / 49.4 / 3.9 | +0.9542% | +0.9645% |
+| 1% reference, K4/30d | +0.5885% | -0.1620% | 0.5636 | 40.8 / 44.8 / 4.0 | +0.5064% | +0.4723% |
+
+These are ten-seed means, with standard and higher-cost assumptions as in the
+previous entry. Knife 3 beat current in 1/10 standard-cost seeds, retaining
+more ETH and showing a less negative mean worst value. The 0.6% gap won 0/10
+standard and 7/10 higher-cost seeds. The 8% trend produced identical results
+to current in every seed under all three cost scenarios; this period did not
+distinguish them.
+
+The additional observed-gas stress uses 0.62 STRK per successful trade,
+0.005 trigger buffer and 0.001 fill loss. The 58 actual successful trades in
+this forward period had median recorded gas of 0.6182 STRK and mean 0.6329
+STRK. This fee was selected **after** observing the period, is held constant
+in the replay, and is not a model of varying future gas or actual fills.
+Under it, knife 3 and the 0.6% gap beat current in 2/10 and 1/10 seeds.
+Results need not change monotonically with gas because trade decisions and
+subsequent inventory can change.
+
+The actual recorded wallet returned **+0.0092%** versus hold, with a -0.2829%
+worst sampled value, 0.5411 minimum ETH and 27 opens / 31 closes. Its result
+is far below the simulated current means, even under these cost stresses.
+This is not a controlled live-versus-simulation test: the replay assumes
+size-independent re-quotes and modeled execution and failures, while actual
+fills, fees and timing differ. Some early trades occur at similar times, but
+the paths diverge; the discrepancy is not explained by this experiment and
+limits confidence in the simulated returns.
+
+### 2026-12-05 — Post-gap replay extended
+
+The same candidates were also replayed from **2026-10-31 11:34:28.254 UTC**
+through the same December 5 end, with the actual starting state: 277,345
+quotes, 14 gaps over 60 seconds (largest 61 minutes) and 230 missing
+ETH-direction quotes. This overlaps previous research and is not a new
+independent forward test.
+
+| Configuration | Vs hold | Worst vs hold | Min ETH | Opens / closes / new positions left | Higher-cost vs hold |
+|---|---:|---:|---:|---:|---:|
+| Current + 8% trend | +2.2186% | -0.7519% | 0.4023 | 245.1 / 249.2 / 3.9 | +1.6739% |
+| Current | +2.2082% | -0.7646% | 0.4030 | 246.6 / 250.7 / 3.9 | +1.6234% |
+| Current + knife 3 | +2.0519% | -0.7200% | 0.4100 | 233.6 / 237.6 / 4.0 | +1.5290% |
+| Current + 0.6% gap | +1.8158% | -0.6476% | 0.4100 | 194.4 / 197.6 / 4.8 | +1.4764% |
+| 1% reference, K4/30d | +0.2870% | -1.3935% | 0.4672 | 204.9 / 208.9 / 4.0 | +0.0491% |
+
+Trend 8% beat current in 6/10 standard seeds and 9/10 higher-cost seeds;
+knife 3 won 1/10 and 2/10, and the 0.6% gap 0/10 and 1/10. The actual
+recorded wallet returned +0.1007% versus hold, with -1.2297% worst sampled
+value and 0.3951 minimum ETH. The October 17 position was also open at this
+start, but the replay does not identify which historical position a simulated
+close matched in its result events.
+
+The snapshots contain seven inherited unmatched ETH sales without timestamps.
+The replay treats these legacy records as predating either start, so their
+historical availability cannot be independently established from these
+records. The original common-period tables remain unchanged. Given the short
+forward window and the substantial actual-versus-simulated gap, these runs
+do not justify a live setting change.
+
 ### Next check
 
-Compare current and its knife strength 3, 0.6% gap and 8% trend variants
-on a longer non-overlapping period after **2026-12-03 20:34:59.826 UTC**,
-including cost sensitivity, inventory and downside. Treat new data as a
-forward test only if candidates were selected before it.
+Investigate the actual-versus-replay execution gap, including quote size,
+fills, fees and timing, before relying on simulated returns. Continue the
+preselected comparisons over a longer non-overlapping period.
