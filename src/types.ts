@@ -16,6 +16,15 @@ export type StoredResourceBounds = {
     l1_data_gas?: StoredResourceBound
 }
 
+export type TrendGapAdjustment = {
+    referenceRatio: number,
+    hourlyVolatility: number,
+    multiplier: number,
+    logMove: number,
+    openingGapBeforePermille: number,
+    openingGapAfterPermille: number
+}
+
 export type TxData = {
     hash: string;
     status?: 'SUCCEEDED' | 'REVERTED' | 'NOT_FOUND',
@@ -36,7 +45,8 @@ export type TxData = {
     failedFeesIncluded?: string,
     actualFees?: string,
     // falling-knife counter active when this trade opened (it raised the opening gap); its counter trade needs TRADE_DIFFERENCE_1000 * min(counter, FALLING_KNIFE_BUYBACK_CAP) (missing = 1)
-    fallingKnifeCounter?: number
+    fallingKnifeCounter?: number,
+    trendGapAdjustment?: TrendGapAdjustment
 }
 
 export type QuoteData = {
@@ -51,6 +61,7 @@ export type QuoteData = {
     feesStrk?: BigNumber,
     // the maximum fee in strk with which this trade would still be profitable (break-even fee)
     maxFeesStrk?: BigNumber
+    trendGapAdjustment?: TrendGapAdjustment
 }
 
 export type FailedTransactions = {

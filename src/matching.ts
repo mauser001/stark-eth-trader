@@ -1,5 +1,5 @@
 import { BigNumber } from "@ethersproject/bignumber";
-import { TxData } from "./types";
+import { TrendGapAdjustment, TxData } from "./types";
 import { AggregateData } from "./aggregate";
 
 // ---------------------------------------------------------------------------
@@ -18,6 +18,7 @@ export interface ReportTransaction {
     balanceStrk: BigNumber,
     matchedBy?: string
     fallingKnifeCounter?: number
+    trendGapAdjustment?: TrendGapAdjustment
 }
 
 export function toReportTransactions(rawTransactions: TxData[]): ReportTransaction[] {
@@ -34,7 +35,8 @@ export function toReportTransactions(rawTransactions: TxData[]): ReportTransacti
             balanceEth: BigNumber.from(t.balanceEth),
             balanceStrk: BigNumber.from(t.balanceStrk),
             matchedBy: t.matchedBy,
-            fallingKnifeCounter: t.fallingKnifeCounter
+            fallingKnifeCounter: t.fallingKnifeCounter,
+            trendGapAdjustment: t.trendGapAdjustment
         }))
         .sort((a, b) => a.date.getTime() - b.date.getTime())
 }
@@ -139,6 +141,7 @@ export interface MatchGroupTotals {
     // Kept for diagnostics/archive data, but excluded from matched P&L.
     failedFeesEth: BigNumber
     matchedFallingKnifeCounter?: number
+    trendGapAdjustments?: TrendGapAdjustment[]
 }
 
 export function getMatchedFallingKnifeCounter(trades: ReportTransaction[]): number | undefined {
@@ -162,8 +165,10 @@ export function computeMatchGroupTotals(trades: ReportTransaction[], fallbackFee
     const closingFeeEstimated = !closingFeeKnown && fallbackFeeStrk !== undefined
     const closingFeeStrk = closingTrade.actualFees ?? (fallbackFeeStrk ?? BigNumber.from(0))
     const txFeesEth = closingFeeInEth(trades, closingFeeStrk)
+    const trendGapAdjustments = trades.slice(0, -1).flatMap(t => t.trendGapAdjustment ? [t.trendGapAdjustment] : [])
     return { soldEth, boughtEth, txFeesEth, closingFeeKnown, closingFeeEstimated, failedFeesEth,
-        matchedFallingKnifeCounter: getMatchedFallingKnifeCounter(trades) }
+        matchedFallingKnifeCounter: getMatchedFallingKnifeCounter(trades),
+        trendGapAdjustments: trendGapAdjustments.length ? trendGapAdjustments : undefined }
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +237,7 @@ export interface WebTradeEntry {
     tradeCount?: number
     fallingKnifeCounter?: number
     matchedFallingKnifeCounter?: number
+    trendGapAdjustments?: TrendGapAdjustment[]
 }
 
 export function buildWebTradeEntries(transactions: ReportTransaction[], fallbackFeeStrk?: BigNumber): WebTradeEntry[] {
@@ -257,6 +263,7 @@ export function buildWebTradeEntries(transactions: ReportTransaction[], fallback
                 closingFeeEstimated: totals?.closingFeeEstimated,
                 fallingKnifeCounter: group ? undefined : t.fallingKnifeCounter,
                 matchedFallingKnifeCounter: totals?.matchedFallingKnifeCounter,
+                trendGapAdjustments: group ? totals?.trendGapAdjustments : t.trendGapAdjustment ? [t.trendGapAdjustment] : undefined,
                 status: group ? 'closed' : 'open',
                 fromTimestamp: openers?.length ? openers[0].date.getTime() : undefined,
                 toTimestamp: openers?.length ? openers[openers.length - 1].date.getTime() : undefined,

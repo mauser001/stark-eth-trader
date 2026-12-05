@@ -27,6 +27,7 @@ async function archiveMatchGroups(transactions: TxData[], cutoff: number) {
             closingFeeKnown: totals.closingFeeKnown,
             closingFeeEstimated: totals.closingFeeEstimated,
             matchedFallingKnifeCounter: totals.matchedFallingKnifeCounter,
+            trendGapAdjustments: totals.trendGapAdjustments,
         }
     })
     const recorded = await upsertMatchedGroupSummaries(summaries)

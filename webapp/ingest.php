@@ -44,6 +44,18 @@ function validate_trade($t): bool {
     foreach (['fallingKnifeCounter', 'matchedFallingKnifeCounter'] as $key) {
         if (isset($t[$key]) && (!is_int($t[$key]) || $t[$key] < 1)) return false;
     }
+    if (isset($t['trendGapAdjustments'])) {
+        if (!is_array($t['trendGapAdjustments'])) return false;
+        foreach ($t['trendGapAdjustments'] as $adjustment) {
+            if (!is_array($adjustment)) return false;
+            foreach (['referenceRatio', 'hourlyVolatility', 'multiplier', 'logMove'] as $key) {
+                if (!isset($adjustment[$key]) || (!is_int($adjustment[$key]) && !is_float($adjustment[$key])) || !is_finite($adjustment[$key])) return false;
+            }
+            if ($adjustment['referenceRatio'] <= 0 || $adjustment['hourlyVolatility'] < 0 || $adjustment['multiplier'] <= 1) return false;
+            if (!is_int($adjustment['openingGapBeforePermille'] ?? null) || !is_int($adjustment['openingGapAfterPermille'] ?? null)
+                || $adjustment['openingGapBeforePermille'] < 1 || $adjustment['openingGapAfterPermille'] <= $adjustment['openingGapBeforePermille']) return false;
+        }
+    }
     return true;
 }
 

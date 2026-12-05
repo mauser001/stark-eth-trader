@@ -11,6 +11,10 @@ const reportEnv = {
     SELL_PERCENT: '1', TRADE_DIFFERENCE_1000: '10',
     MIN_SEL_AMOUNT_STRK: '1', MIN_SEL_AMOUNT_ETH: '1'
 };
+const trendAdjustment = {
+    referenceRatio: 100000000, hourlyVolatility: 0.0075, multiplier: 2,
+    logMove: Math.log(1.2), openingGapBeforePermille: 5, openingGapAfterPermille: 10
+};
 
 function trade(hash, timestamp, overrides = {}) {
     return {
@@ -33,6 +37,23 @@ test('report conversion preserves applied counters and optional historical value
     assert.equal(txs[0].fallingKnifeCounter, 3);
     assert.equal(txs[1].fallingKnifeCounter, undefined);
     assert.equal(buildWebTradeEntries(txs)[0].fallingKnifeCounter, 3);
+});
+
+test('trend adjustments survive report conversion and matched groups without including the closer', () => {
+    const txs = toReportTransactions([
+        trade('open', 1000, { matchedBy: 'close', trendGapAdjustment: trendAdjustment }),
+        trade('open2', 1500, { matchedBy: 'close', trendGapAdjustment: { ...trendAdjustment, multiplier: 3 } }),
+        trade('close', 2000, { sell: 'strk', matchedBy: 'open', trendGapAdjustment: { ...trendAdjustment, multiplier: 3 } }),
+        trade('next', 3000, { trendGapAdjustment: trendAdjustment }),
+        trade('old', 4000)
+    ]);
+    assert.deepEqual(txs[0].trendGapAdjustment, trendAdjustment);
+    assert.equal(txs[4].trendGapAdjustment, undefined);
+    const entries = buildWebTradeEntries(txs);
+    assert.deepEqual(entries.find(t => t.hash === 'close').trendGapAdjustments, [trendAdjustment, { ...trendAdjustment, multiplier: 3 }]);
+    assert.deepEqual(entries.find(t => t.hash === 'next').trendGapAdjustments, [trendAdjustment]);
+    assert.equal(entries.find(t => t.hash === 'old').trendGapAdjustments, undefined);
+    assert.match(render(entries, null)[1].innerHTML, /Trend gap: 0\.5% → 1\.0%.*vol 0\.75%\/h/);
 });
 
 test('matched groups report the highest opener counter, not the closing counter', () => {
@@ -120,15 +141,15 @@ test('console reports show applied and matched counters, including archived summ
     const aggregatePath = path.join(dir, 'aggregate.json');
     try {
         fs.writeFileSync(tradesPath, JSON.stringify([
-            trade('first', 1000, { matchedBy: 'closer', fallingKnifeCounter: 4 }),
+            trade('first', 1000, { matchedBy: 'closer', fallingKnifeCounter: 4, trendGapAdjustment: trendAdjustment }),
             trade('closer', 2000, { matchedBy: 'first', sell: 'strk' }),
-            trade('open-eth', 3000, { fallingKnifeCounter: 2 }),
+            trade('open-eth', 3000, { fallingKnifeCounter: 2, trendGapAdjustment: trendAdjustment }),
             trade('open-strk', 4000, { sell: 'strk', fallingKnifeCounter: 3 })
         ]));
         fs.writeFileSync(aggregatePath, JSON.stringify({ externalTransfers: [], matchedGroups: [{
             closingHash: 'archived', tradeCount: 2, fromTimestamp: 500, toTimestamp: 800,
             soldEth: '1', boughtEth: '2', txFeesEth: '0', failedFeesEth: '0',
-            closingFeeKnown: true, matchedFallingKnifeCounter: 5
+            closingFeeKnown: true, matchedFallingKnifeCounter: 5, trendGapAdjustments: [trendAdjustment]
         }] }));
         const run = name => execFileSync(process.execPath, [path.join(__dirname, '..', 'dist', 'reporting.js'), name], {
             encoding: 'utf8', env: { ...process.env, ...reportEnv, TRADE_FILE: tradesPath, AGGREGATE_FILE: aggregatePath }
@@ -136,11 +157,14 @@ test('console reports show applied and matched counters, including archived summ
         for (const name of ['open', 'unmatched']) {
             const output = run(name);
             assert.match(output, /ETH->STRK.*fallingKnifeCounter: 2/);
+            assert.match(output, /trend gap: 0\.5% -> 1\.0%, multiplier 2\.00, hourly volatility 0\.75%/);
             assert.match(output, /STRK->ETH.*fallingKnifeCounter: 3/);
         }
         const matched = run('matched');
         assert.match(matched, /matched fallingKnifeCounter: 4/);
         assert.match(matched, /archived.*matched fallingKnifeCounter: 5/);
+        assert.match(matched, /archived.*trend gap: 0\.5% -> 1\.0%/);
+        assert.match(matched, /matched.*trend gap: 0\.5% -> 1\.0%/);
         assert.match(run('matched-detail'), /matched fallingKnifeCounter: 4/);
     } finally {
         fs.rmSync(tradesPath, { force: true });
@@ -156,7 +180,7 @@ test('extraction and backfill persist the matched counter after opener trades ar
     try {
         fs.writeFileSync(tradesPath, JSON.stringify([
             trade('initial', 500, { matchedBy: 'initial' }),
-            trade('opener', 1000, { matchedBy: 'closer', fallingKnifeCounter: 4 }),
+            trade('opener', 1000, { matchedBy: 'closer', fallingKnifeCounter: 4, trendGapAdjustment: trendAdjustment }),
             trade('closer', 2000, { matchedBy: 'opener', sell: 'strk' })
         ]));
         const run = script => execFileSync(process.execPath, [path.join(__dirname, '..', 'dist', script)], {
@@ -164,9 +188,11 @@ test('extraction and backfill persist the matched counter after opener trades ar
         });
         run('extractMatched.js');
         assert.equal(JSON.parse(fs.readFileSync(aggregatePath, 'utf8')).matchedGroups[0].matchedFallingKnifeCounter, 4);
+        assert.deepEqual(JSON.parse(fs.readFileSync(aggregatePath, 'utf8')).matchedGroups[0].trendGapAdjustments, [trendAdjustment]);
         assert.ok(!JSON.parse(fs.readFileSync(tradesPath, 'utf8')).some(t => t.hash === 'opener'));
         run('backfillAggregate.js');
         assert.equal(JSON.parse(fs.readFileSync(aggregatePath, 'utf8')).matchedGroups[0].matchedFallingKnifeCounter, 4);
+        assert.deepEqual(JSON.parse(fs.readFileSync(aggregatePath, 'utf8')).matchedGroups[0].trendGapAdjustments, [trendAdjustment]);
     } finally {
         for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name));
         fs.rmdirSync(dir);

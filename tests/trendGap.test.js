@@ -1,8 +1,12 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { BigNumber } = require('@ethersproject/bignumber');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { createRequire } = require('node:module');
 
-Object.assign(process.env, { SELL_PERCENT: '3', TRADE_DIFFERENCE_1000: '5', MIN_SEL_AMOUNT_STRK: '1', MIN_SEL_AMOUNT_ETH: '1' });
+Object.assign(process.env, { SELL_PERCENT: '3', TRADE_DIFFERENCE_1000: '5', MIN_SEL_AMOUNT_STRK: '1', MIN_SEL_AMOUNT_ETH: '1', MIN_GAS_FEES: '1', TIP: '0' });
 const { toRatioPoints, removeSpikes, getHourlyVol, getTrendGap, applyTrendGap, pruneRatioPoints, mergeRatioPoints } = require('../dist/trendGap');
 
 const DAY = 86_400_000;
@@ -62,6 +66,105 @@ test('applyTrendGap widens only the direction buying the coin that fell', () => 
     // within the move threshold nothing changes
     assert.equal(applyTrendGap('eth', base, gap, BigNumber.from(1050), 0.1).difference.toString(), '15');
     assert.equal(applyTrendGap('eth', base, undefined, BigNumber.from(1200), 0.1).difference.toString(), '15');
+});
+
+test('only an executed opening quote carries the actual trend adjustment', async () => {
+    const filename = path.resolve(__dirname, '../dist/quote.js');
+    const localRequire = createRequire(filename);
+    let responses = [];
+    const requireOffline = name => {
+        if (name === '@avnu/avnu-sdk') return { getQuotes: async () => responses };
+        if (name === './quoteLog') return { recordQuoteRatio() {} };
+        return localRequire(name);
+    };
+    const mod = { exports: {} };
+    const load = new vm.Script(`(function(require,module,exports){${fs.readFileSync(filename, 'utf8')}\n})`)
+        .runInNewContext({ process, console, setTimeout });
+    load(requireOffline, mod, mod.exports);
+    const wad = n => BigInt(n) * 10n ** 18n;
+    const quote = (sellAmount, buyAmount) => ({ sellAmount, buyAmount, gasFees: 0n, estimatedSlippage: 0 });
+    const gap = { refRatio: 100000000, mult: 2, hourlyVol: 0.0075 };
+    const opening = { hash: 'seed', sell: 'eth', matchedBy: 'initial' };
+    const request = (sell, amount, ratio, tx, trend = gap, difference = 5) =>
+        mod.exports.getQuote(sell, BigNumber.from(amount.toString()), { address: 'test' }, {},
+            BigNumber.from(ratio), tx, [], BigNumber.from(0), undefined, BigNumber.from(difference), trend, true);
+
+    responses = [quote(wad(1), wad(1100)), quote(wad(1), wad(1200))];
+    const result = await request('eth', wad(1), 100000000, opening);
+    assert.ok(result.quote);
+    assert.equal(result.trendGapAdjustment.referenceRatio, gap.refRatio);
+    assert.equal(result.trendGapAdjustment.hourlyVolatility, gap.hourlyVol);
+    assert.equal(result.trendGapAdjustment.multiplier, 2);
+    assert.equal(result.trendGapAdjustment.openingGapBeforePermille, 5);
+    assert.equal(result.trendGapAdjustment.openingGapAfterPermille, 10);
+    assert.ok(Math.abs(result.trendGapAdjustment.logMove - Math.log(1.2)) < 1e-12);
+
+    const inactive = await request('eth', wad(1), 100000000, opening, { ...gap, mult: 1 });
+    assert.ok(inactive.quote);
+    assert.equal(inactive.trendGapAdjustment, undefined);
+    const roundedAway = await request('eth', wad(1), 100000000, opening, { ...gap, mult: 1.01 });
+    assert.ok(roundedAway.quote);
+    assert.equal(roundedAway.trendGapAdjustment, undefined);
+    responses = [quote(wad(1), wad(1100))];
+    const rejected = await request('eth', wad(1), 100000000, opening, { ...gap, mult: 50 });
+    assert.ok(!rejected?.quote);
+    assert.equal(rejected?.trendGapAdjustment, undefined);
+
+    responses = [quote(wad(1200), wad(2))];
+    const close = await request('strk', wad(1200), 130000000,
+        { hash: 'open', sell: 'eth', sellAmount: wad(1).toString(), buyAmount: wad(1200).toString() });
+    assert.ok(close.quote && close.wasMatch);
+    assert.equal(close.trendGapAdjustment, undefined);
+});
+
+test('submitted opening persists the selected adjustment; a close does not', async () => {
+    const filename = path.resolve(__dirname, '../dist/app.js');
+    const localRequire = createRequire(filename);
+    const wad = n => (BigInt(n) * 10n ** 18n).toString();
+    const adjustment = {
+        referenceRatio: 100000000, hourlyVolatility: 0.0075, multiplier: 2,
+        logMove: Math.log(1.2), openingGapBeforePermille: 5, openingGapAfterPermille: 10
+    };
+    async function run(wasMatch) {
+        let accept;
+        const saved = new Promise(resolve => { accept = resolve; });
+        const tx = { hash: 'seed', matchedBy: 'initial', balanceEth: wad(1), balanceStrk: wad(1200), block: 1 };
+        const account = {
+            address: 'test',
+            estimateInvokeFee: async () => ({ resourceBounds: {} }),
+            execute: async () => ({ transaction_hash: 'submitted' })
+        };
+        const stubs = {
+            '@avnu/avnu-sdk': { quoteToCalls: async () => ({ calls: [] }) },
+            starknet: { constants: { StarknetChainId: { SN_MAIN: 1, SN_SEPOLIA: 2 }, NetworkName: { SN_MAIN: 1, SN_SEPOLIA: 2 } }, provider: { getDefaultNodeUrl: () => 'offline' } },
+            './account': { getAccount: async () => ({ account, provider: {} }) },
+            './transactions': {
+                checkTransactions: async () => ({ finished: true, tx, unMatched: [], latest: tx, maxFee: undefined, fallingKnife: { counter: 0 }, trendGap: undefined }),
+                getBlock: async () => 10,
+                getFailedTransactions: async () => ({ currentFailedAmmount: '0' }),
+                addTransaction: async value => accept(JSON.parse(JSON.stringify(value)))
+            },
+            './quote': {
+                getBestRatio: () => undefined,
+                getQuote: async () => ({ quote: { sellAmount: 1n, buyAmount: 2n, gasFees: 0n }, sell: 'eth', wasMatch, matchedTx: ['open'], trendGapAdjustment: adjustment })
+            },
+            './math': {
+                getRatio: () => BigNumber.from(100000000),
+                getEstimatedTotalFee: () => 1n, getMaxTotalFee: () => 1n,
+                serializeResourceBounds: () => ({})
+            },
+            './ethernet': { notifyRunSucceeded() {}, restartEthernetAdapterIfNetworkIssue: async () => {} },
+            './quoteLog': { flushQuoteLog() {} },
+            './startupLog': { logStartup() {} }
+        };
+        const mod = { exports: {} };
+        const load = new vm.Script(`(function(require,module,exports){${fs.readFileSync(filename, 'utf8')}\n})`)
+            .runInNewContext({ process: { env: process.env, on() {} }, console: { log() {}, warn() {} }, setTimeout() {} });
+        load(name => stubs[name] ?? localRequire(name), mod, mod.exports);
+        return Promise.race([saved, new Promise((_, reject) => setTimeout(() => reject(new Error('Trade was not saved')), 1000))]);
+    }
+    assert.deepEqual((await run(false)).trendGapAdjustment, adjustment);
+    assert.equal((await run(true)).trendGapAdjustment, undefined);
 });
 
 test('pruneRatioPoints keeps the window plus the newest older reference trades', () => {

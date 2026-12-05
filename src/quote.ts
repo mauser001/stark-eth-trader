@@ -2,7 +2,7 @@ import { AvnuOptions, Quote, QuoteRequest, getQuotes } from "@avnu/avnu-sdk"
 import { BigNumber } from "@ethersproject/bignumber"
 import { Account } from "starknet"
 import { BUYBACK_MIN_MULTIPLIER, FALLING_KNIFE_BUYBACK_CAP, FALLING_KNIFE_DECAY_HOURS, FALLING_KNIFE_MATCH_COUNT, FALLING_KNIFE_TX_COUNT, MIN_GAS_FEES, TIP_FEE_STRK, TRADE_DIFFERENCE_1000, TREND_GAP_MOVE_1000 } from "./conts"
-import { EthOrStrk, QuoteData, TxData } from "./types"
+import { EthOrStrk, QuoteData, TrendGapAdjustment, TxData } from "./types"
 import { applyRatio, getRatio } from "./math"
 import { applyTrendGap, TrendGap } from "./trendGap"
 import { recordQuoteRatio } from "./quoteLog"
@@ -10,12 +10,20 @@ import { effectiveCounter, getLastOpeningTimestamp } from "./fallingKnife"
 export { effectiveCounter, getLastOpeningTimestamp } from "./fallingKnife"
 
 // opening gap for a quote: the trend gap compares the quote's market ratio (before our fee deduction) with the trend reference
-function getOpenDifference(sell: EthOrStrk, quote: Quote, openDifference: BigNumber, trendGap: TrendGap | undefined, suppressLogs: boolean): BigNumber {
+function getOpenDifference(sell: EthOrStrk, quote: Quote, openDifference: BigNumber, trendGap: TrendGap | undefined, suppressLogs: boolean): { difference: BigNumber, adjustment?: TrendGapAdjustment } {
     const quoteRatio = getTxRatio(sell, BigNumber.from(quote.sellAmount), BigNumber.from(quote.buyAmount))
     const { difference, move } = applyTrendGap(sell, openDifference, trendGap, quoteRatio, TREND_GAP_MOVE_1000 / 1000)
     if (!suppressLogs && move !== undefined && !difference.eq(openDifference))
         console.log(`trend gap: ratio moved ${((Math.exp(move) - 1) * 100).toFixed(1)}% vs reference ${trendGap?.refRatio.toFixed(0)}, open difference for selling ${sell}: ${openDifference.toString()} -> ${difference.toString()}`)
-    return difference
+    if (!trendGap || move === undefined || difference.eq(openDifference)) return { difference }
+    return { difference, adjustment: {
+        referenceRatio: trendGap.refRatio,
+        hourlyVolatility: trendGap.hourlyVol,
+        multiplier: Math.round(trendGap.mult * 100) / 100,
+        logMove: move,
+        openingGapBeforePermille: openDifference.toNumber(),
+        openingGapAfterPermille: difference.toNumber()
+    } }
 }
 
 export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: Account, avnuOptions: AvnuOptions, ratio: BigNumber, tx: TxData, unMatched: TxData[] = [], failedFees: BigNumber = BigNumber.from('0'), maxTrackedFee?: BigNumber, openDifference: BigNumber = TRADE_DIFFERENCE_1000, trendGap?: TrendGap, suppressLogs = false, minBuybackMultiplier = BUYBACK_MIN_MULTIPLIER): Promise<QuoteData | undefined> {
@@ -27,8 +35,10 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
     const matchDifference = getMatchTradeDifference([tx], minBuybackMultiplier)
     // We get a list of quotes - it seems we always get one, but maybe in the future there will be more so we compare them
     quotes.forEach((q) => {
-        const data = checkQuote(sell, q, quote?.ratio || ratio, tx, failedFees, matchDifference, getOpenDifference(sell, q, openDifference, trendGap, suppressLogs), maxTrackedFee, getPriorFees(sell, [tx]), suppressLogs)
+        const opening = getOpenDifference(sell, q, openDifference, trendGap, suppressLogs)
+        const data = checkQuote(sell, q, quote?.ratio || ratio, tx, failedFees, matchDifference, opening.difference, maxTrackedFee, getPriorFees(sell, [tx]), suppressLogs)
         if (data) {
+            if (data.quote && !data.wasMatch && opening.adjustment) data.trendGapAdjustment = opening.adjustment
             quote = data
             if (quote.wasMatch) {
                 quote.matchedTx = [tx.hash]
@@ -74,7 +84,8 @@ export async function getQuote(sell: EthOrStrk, sellAmount: BigNumber, account: 
                     const combinedDifference = getMatchTradeDifference(matchedTxs, minBuybackMultiplier)
                     // We get a list of quotes - it seems we always get one, but maybe in the future there will be more so we compare them
                     quotes.forEach((q) => {
-                        const data = checkQuote(sell, q, testRatio, combinedTestTx, failedFees, combinedDifference, getOpenDifference(sell, q, openDifference, trendGap, suppressLogs), maxTrackedFee, priorFees, suppressLogs)
+                        const opening = getOpenDifference(sell, q, openDifference, trendGap, suppressLogs)
+                        const data = checkQuote(sell, q, testRatio, combinedTestTx, failedFees, combinedDifference, opening.difference, maxTrackedFee, priorFees, suppressLogs)
                         if (data?.quote) {
                             quote = { ...data, matchedTx }
                             testRatio = quote.ratio

@@ -93,6 +93,14 @@ undated trades. Missing receipts or out-of-order results are errors.
 
 ## Reporting
 
+Opening trades record trend/volatility details only when they actually widen the
+opening gap: the reference ratio, hourly volatility, rounded multiplier, log
+ratio move, and gap before and after the adjustment (per mille). The earlier
+gap already includes any falling-knife adjustment. Console and dashboard trade
+reports show the recorded adjustment, including for matched groups; archive
+summaries preserve it. Historical trades without these fields are unknown, not
+proof that no adjustment applied. Rejected opportunities are not recorded.
+
 ### Offline quote replay
 
 See [the replay experiment log](docs/replay-experiments.md) for historical

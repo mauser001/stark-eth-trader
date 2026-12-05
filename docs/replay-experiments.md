@@ -146,9 +146,125 @@ case used 0.35 STRK gas, 0.005 trigger buffer and 0.001 additional fill loss;
 one of its three paired seeds favored the reference. The early winner retained
 less ETH at its minimum (0.5159 vs 0.5264).
 
+### 2026-12-03 — New-period and rally replay
+
+Forward comparison of the previously selected cases from **2026-11-28
+11:58:56.467 UTC through 2026-12-03 17:00:02.895 UTC**, using the historical
+starting wallet and inventory: 41,565 quotes, three gaps over 60 seconds and
+67 missing ETH-direction quotes. STRK's indicative price in ETH rose 67.7%
+from its December 3 low to its later high, then fell 14.1% from that high to
+the end; this is not a USD price change. Standard assumptions match the earlier
+ten-seed full-period comparison.
+
+| Configuration | Vs hold | Worst vs hold | Min ETH | Opens / closes / new positions left | Higher-cost vs hold |
+|---|---:|---:|---:|---:|---:|
+| Trend threshold 8% | +0.1969% | -1.0631% | 0.3916 | 80.8 / 83.8 / 7.0 | -0.0223% |
+| K2 / 21d | +0.1860% | -1.0701% | 0.3915 | 79.6 / 82.6 / 7.0 | -0.0168% |
+| K4 / 30d reference | +0.1855% | -1.0705% | 0.3915 | 79.6 / 82.6 / 7.0 | -0.0234% |
+| Base gap 0.6% | +0.1556% | -1.1144% | 0.3994 | 68.5 / 71.6 / 6.9 | -0.1096% |
+| 1% reference | -0.1539% | -1.4772% | 0.4282 | 63.6 / 66.6 / 7.0 | -0.2177% |
+
+Counts, returns, worst values and minimum balances are seed means. K2/21d
+beat K4/30d in 8/10 paired seeds by a mean 0.0005 percentage points; the 8%
+threshold also won 8/10, by 0.0114 points. The 1% reference lost 10/10 but
+retained more ETH. Under higher costs, K2/21d won 4/10, despite a 0.0066-point
+mean advantage; the 8% threshold won 8/10 by 0.0011 points. Higher costs use
+0.35 STRK gas, 0.005 trigger buffer and 0.001 fill loss. All five averages
+were negative versus hold under that stress. Closes can include inherited
+positions; the position count includes only new positions remaining open.
+
+An exploratory subperiod from **2026-12-03 02:23:57.820 UTC** (the observed
+low) to the same end uses its own actual starting wallet and inventory. It has
+4,846 quotes, no gaps over 60 seconds and 62 missing ETH-direction quotes.
+K2/21d returned -0.8938% versus hold, with a -2.7642% mean worst, versus
+-0.9072% and -2.7775% for K4/30d; the 8% threshold returned -0.8934% and
+the 1% reference -1.1453%. Under higher costs K2/21d returned -1.0823%.
+All configurations started at the same minimum ETH of 0.3951. This overlapping,
+post-selected window is not a separate forward test and cannot be added to the
+longer period. Missing-direction marks and size-independent fills limit both
+experiments. The new results do not justify changing the historical tables or
+selecting a new live setting.
+
+### 2026-12-03 — All available quotes
+
+Replayed **2026-10-17 12:53:01.605 UTC through 2026-12-03 17:16:36.578 UTC**
+from the historical starting wallet and inventory. The snapshot contains
+347,094 quotes, 19 gaps over 60 seconds and 172 missing ETH-direction quotes.
+The largest gap is approximately 2 days 21 hours; another is over 18 hours.
+These are all available quotes, not a continuous market record. Prices and
+potential trades during gaps are unknown.
+
+Compared 47 tuning2 and combined-trend cases, then isolated the two leading
+changes against current K2/21d, for 49 cases in total. The following are
+ten-seed means; each isolated variant changes only its named setting from
+current. The 8% trend variant here also retains current K2/21d.
+
+| Configuration | Vs hold | Worst vs hold | Min ETH | Opens / closes / new positions left | Higher-cost vs hold |
+|---|---:|---:|---:|---:|---:|
+| Current + knife strength 3 | **+2.1949%** | -1.0723% | 0.4775 | 172.1 / 166.3 / 6.8 | +1.7446% |
+| Current + base gap 0.6% | +2.1601% | -1.0723% | 0.4718 | 147.2 / 141.2 / 8.0 | +1.8096% |
+| Current: knife 2, gap 0.5%, K2/21d | +1.8030% | -2.0134% | 0.4492 | 172.0 / 164.0 / 9.0 | +1.5591% |
+| Current + 8% trend | +1.7889% | -2.0710% | 0.4478 | 171.5 / 163.7 / 8.8 | +1.6130% |
+| 1% reference, K4/30d | +1.0628% | -0.5698% | 0.5484 | 146.0 / 139.0 / 8.0 | +0.8893% |
+
+Knife 3 was the highest mean final return among these 49 tested cases and
+beat current in 10/10 paired seeds, by 0.3919 percentage points on average.
+The 0.6% gap beat current in 10/10 by 0.3571 points. Under higher costs,
+knife 3 beat current in 8/10 seeds, and the 0.6% gap in 10/10. Knife 3 beat
+the gap in 6/10 standard-cost seeds but only 1/10 higher-cost seeds.
+Higher-cost runs used 0.35 STRK gas, 0.005 trigger buffer and 0.001 fill loss;
+only the sweep's three leaders, current, both 8% variants, the 2% reference
+and 1% reference, plus the two isolated variants, were stress-tested.
+
+In the overlapping recent subperiod starting **2026-11-28 11:58:56.467 UTC**,
+using its own actual starting inventory and the same new end, standard-cost
+current / knife 3 / gap 0.6% returned +0.2429% / +0.2835% / +0.2296%.
+Knife 3 beat current in 10/10 seeds; the gap won 3/10. Under higher costs they
+returned +0.0389% / +0.0592% / -0.0477%, with knife 3 winning 8/10 and the
+gap 0/10 against current. This subperiod overlaps the selection data and is
+not an independent forward test.
+
+The full-period ranking is in-sample, and both leading changes were selected
+after examining this same price history. Seed outcomes are not independent
+market paths. The 0.6% gap also changes buyback targets and trend scaling.
+The prior tables retain their original common period; these results increase
+the priority of testing knife 3 and the 0.6% gap, but do not by themselves
+justify a live change.
+
+### 2026-12-03 — Restart after the long quote gap
+
+There were **82,816 quotes before the gap**, from October 17 through October
+28, and 265,370 afterward through **2026-12-03 20:34:59.826 UTC**. The
+post-gap replay starts at the first available quote, **2026-10-31
+11:34:28.254 UTC**, and seeds the actual trade history, wallet and open
+inventory immediately before that quote. It has 14 gaps over 60 seconds,
+including one of approximately 61 minutes, and 179 missing ETH-direction
+quotes.
+
+| Configuration | Vs hold | Worst vs hold | Min ETH | Opens / closes / new positions left | Higher-cost vs hold |
+|---|---:|---:|---:|---:|---:|
+| Current + 8% trend | **+1.5205%** | -0.7519% | 0.4023 | 185.0 / 184.8 / 7.2 | +1.3091% |
+| Current | +1.5190% | -0.7646% | 0.4030 | 186.1 / 186.0 / 7.1 | +1.2788% |
+| Current + knife strength 3 | +1.4799% | -0.7200% | 0.4100 | 179.7 / 179.7 / 7.0 | +1.2503% |
+| Current + 0.6% gap | +1.4799% | -0.6476% | 0.4100 | 156.4 / 156.5 / 6.9 | +1.0781% |
+| 1% reference, K4/30d | +0.6524% | -0.4398% | 0.4672 | 162.5 / 162.5 / 7.0 | +0.5164% |
+
+These are ten-seed means, with the same standard and higher-cost assumptions
+as the previous entry. The 8% trend beat current in 6/10 paired standard-cost
+seeds by only 0.0015 percentage points on average; under higher costs it won
+8/10 by 0.0303 points. Knife 3 won 2/10 under each cost scenario, although
+its mean worst vs hold and minimum ETH were better. The 0.6% gap won 1/10
+under standard costs and 0/10 under higher costs.
+
+Unlike the full-history replay, this replay uses the actual post-gap state,
+not the simulated state carried into the gap, and ends over three hours later.
+Both the starting state and period differ, so the change in ranking cannot be
+attributed solely to pre-gap quotes. This overlapping, in-sample comparison
+does not validate a new live setting.
+
 ### Next check
 
-Compare K2/21d, K4/30d, 1% size and the 8% trend threshold on a new period
-starting after **2026-11-28 11:58:45.758 UTC**. Record return, worst vs hold,
-min ETH, trade counts, remaining positions, paired seeds and cost sensitivity.
-Treat new data as a forward test only if candidates were selected before it.
+Compare current and its knife strength 3, 0.6% gap and 8% trend variants
+on a longer non-overlapping period after **2026-12-03 20:34:59.826 UTC**,
+including cost sensitivity, inventory and downside. Treat new data as a
+forward test only if candidates were selected before it.

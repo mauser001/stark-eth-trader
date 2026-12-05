@@ -3,7 +3,7 @@ import { getTransactionData } from "./transactions";
 import { BigNumber } from "@ethersproject/bignumber";
 import { RATIO_MULTI } from "./conts";
 import { getTxRatio } from "./quote";
-import { TxData } from "./types";
+import { TrendGapAdjustment, TxData } from "./types";
 import { MatchedEntry, ReportTransaction, buildBalanceTurningPoints, buildMatchedEntries, buildProgressSeries, computeMatchGroupTotals, getAverageActualFeesStrk, getMatchGroups, toReportTransactions } from "./matching";
 import { AggregateData, ExternalTransfer, getAggregateData } from "./aggregate";
 import { loadArchivedTransactions } from "./archives";
@@ -33,6 +33,10 @@ function formatPercent(permille?: BigNumber): string {
 
 function knifeNote(counter?: number, matched = false): string {
     return counter && counter > 1 ? ` | ${matched ? 'matched ' : ''}fallingKnifeCounter: ${counter}` : ''
+}
+
+function trendNotes(adjustments?: TrendGapAdjustment[]): string {
+    return (adjustments ?? []).map(a => ` | trend gap: ${(a.openingGapBeforePermille / 10).toFixed(1)}% -> ${(a.openingGapAfterPermille / 10).toFixed(1)}%, multiplier ${a.multiplier.toFixed(2)}, hourly volatility ${(a.hourlyVolatility * 100).toFixed(2)}%, ratio move ${(Math.expm1(a.logMove) * 100).toFixed(1)}%`).join('')
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +131,7 @@ function reportOpen(transactions: ReportTransaction[]) {
         if (!isMatched && t.hash !== 'initial') {
             const ratio = getTxRatio(t.isSellingEth ? 'eth' : 'strk', t.sellAmount, t.buyAmount)
             const direction = t.isSellingEth ? 'ETH->STRK' : 'STRK->ETH'
-            console.log(`${formatDayMonth(t.date)}: ratio: ${(ratio.toNumber() / RATIO_MULTI).toFixed(2)} ${direction} sell: ${formatBig8(t.sellAmount)} | buy: ${formatBig8(t.buyAmount)}${knifeNote(t.fallingKnifeCounter)}`)
+            console.log(`${formatDayMonth(t.date)}: ratio: ${(ratio.toNumber() / RATIO_MULTI).toFixed(2)} ${direction} sell: ${formatBig8(t.sellAmount)} | buy: ${formatBig8(t.buyAmount)}${knifeNote(t.fallingKnifeCounter)}${trendNotes(t.trendGapAdjustment ? [t.trendGapAdjustment] : undefined)}`)
         }
     }
     console.log(`Tx Count-> Eth: ${count.ethSell} (open: ${count.ethSell - count.ethMatched}) | Strk: ${count.strkSell} (open: ${count.strkSell - count.strkMatched})`)
@@ -203,18 +207,19 @@ function reportMatched(transactions: ReportTransaction[], aggregate: AggregateDa
     const filledFromArchive = [...aggregate.matchedGroups]
         .sort((a, b) => b.toTimestamp - a.toTimestamp)
         .slice(0, missing)
-    const displayEntries: { date: Date, label: string, netEth: BigNumber, closingFeeKnown: boolean, closingFeeEstimated: boolean, matchedFallingKnifeCounter?: number }[] = filledFromArchive.map(g => ({
+    const displayEntries: { date: Date, label: string, netEth: BigNumber, closingFeeKnown: boolean, closingFeeEstimated: boolean, matchedFallingKnifeCounter?: number, trendGapAdjustments?: TrendGapAdjustment[] }[] = filledFromArchive.map(g => ({
         date: new Date(g.toTimestamp),
         label: `matched ${g.tradeCount - 1} tx (archived)`,
         netEth: BigNumber.from(g.boughtEth).sub(g.soldEth).sub(
             g.closingFeeKnown === true || g.closingFeeEstimated === true ? g.txFeesEth : 0),
         closingFeeKnown: g.closingFeeKnown === true,
         closingFeeEstimated: g.closingFeeEstimated === true,
-        matchedFallingKnifeCounter: g.matchedFallingKnifeCounter
+        matchedFallingKnifeCounter: g.matchedFallingKnifeCounter,
+        trendGapAdjustments: g.trendGapAdjustments
     }))
 
     for (const { trades } of groups) {
-        const { soldEth, boughtEth, txFeesEth, failedFeesEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter } = computeMatchGroupTotals(trades, fallbackFeeStrk)
+        const { soldEth, boughtEth, txFeesEth, failedFeesEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter, trendGapAdjustments } = computeMatchGroupTotals(trades, fallbackFeeStrk)
         totalSoldEth = totalSoldEth.add(soldEth)
         totalBoughtEth = totalBoughtEth.add(boughtEth)
         totalTxFeesEth = totalTxFeesEth.add(txFeesEth)
@@ -222,12 +227,12 @@ function reportMatched(transactions: ReportTransaction[], aggregate: AggregateDa
         if (closingFeeEstimated) estimatedClosingFeeCount++
         else if (!closingFeeKnown) unknownClosingFeeCount++
         const netEth = boughtEth.sub(soldEth).sub(txFeesEth)
-        displayEntries.push({ date: trades[trades.length - 1].date, label: groupDateLabel(trades), netEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter })
+        displayEntries.push({ date: trades[trades.length - 1].date, label: groupDateLabel(trades), netEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter, trendGapAdjustments })
     }
 
-    for (const { date, label, netEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter } of displayEntries.sort((a, b) => a.date.getTime() - b.date.getTime())) {
+    for (const { date, label, netEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter, trendGapAdjustments } of displayEntries.sort((a, b) => a.date.getTime() - b.date.getTime())) {
         const closingDate = formatDayMonth(date)
-        const feeNote = (closingFeeEstimated ? ' after estimated closing fee' : closingFeeKnown ? '' : ' before unknown closing fee') + knifeNote(matchedFallingKnifeCounter, true)
+        const feeNote = (closingFeeEstimated ? ' after estimated closing fee' : closingFeeKnown ? '' : ' before unknown closing fee') + knifeNote(matchedFallingKnifeCounter, true) + trendNotes(trendGapAdjustments)
         if (netEth.isNegative()) {
             console.warn(`${closingDate}: ${label}: We lost ${formatBig8(netEth.abs())} Eth${feeNote}`)
         } else {
@@ -261,7 +266,7 @@ function reportMatchedDetail(transactions: ReportTransaction[], aggregate: Aggre
         console.log(`(including ${archived.groupCount} archived group(s) from previous extractMatched runs, totals only)`)
     }
     for (const { hash, trades } of groups) {
-        const { soldEth, boughtEth, txFeesEth, failedFeesEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter } = computeMatchGroupTotals(trades, fallbackFeeStrk)
+        const { soldEth, boughtEth, txFeesEth, failedFeesEth, closingFeeKnown, closingFeeEstimated, matchedFallingKnifeCounter, trendGapAdjustments } = computeMatchGroupTotals(trades, fallbackFeeStrk)
         totalSoldEth = totalSoldEth.add(soldEth)
         totalBoughtEth = totalBoughtEth.add(boughtEth)
         totalTxFeesEth = totalTxFeesEth.add(txFeesEth)
@@ -273,7 +278,7 @@ function reportMatchedDetail(transactions: ReportTransaction[], aggregate: Aggre
             ? `${formatBig8(txFeesEth)} Eth estimated closing tx fee`
             : closingFeeKnown
                 ? `${formatBig8(txFeesEth)} Eth actual closing tx fee`
-                : 'closing tx fee unknown') + knifeNote(matchedFallingKnifeCounter, true)
+                : 'closing tx fee unknown') + knifeNote(matchedFallingKnifeCounter, true) + trendNotes(trendGapAdjustments)
         if (netEth.isNegative()) {
             console.warn(`We lost ${formatBig8(netEth.abs())} Eth after ${feeNote} (failed tx fees excluded), closing tx: ${hash}`)
         } else {
@@ -355,7 +360,7 @@ function reportUnmatched(transactions: ReportTransaction[]) {
         const sell = t.isSellingEth ? 'eth' : 'strk'
         const ratio = getTxRatio(sell, t.sellAmount, t.buyAmount)
         const direction = t.isSellingEth ? 'ETH->STRK' : 'STRK->ETH'
-        console.log(`${formatDayMonth(t.date)}: ratio: ${(ratio.toNumber() / RATIO_MULTI).toFixed(2)} ${direction} sell: ${formatBig8(t.sellAmount)} | buy: ${formatBig8(t.buyAmount)}${knifeNote(t.fallingKnifeCounter)}`)
+        console.log(`${formatDayMonth(t.date)}: ratio: ${(ratio.toNumber() / RATIO_MULTI).toFixed(2)} ${direction} sell: ${formatBig8(t.sellAmount)} | buy: ${formatBig8(t.buyAmount)}${knifeNote(t.fallingKnifeCounter)}${trendNotes(t.trendGapAdjustment ? [t.trendGapAdjustment] : undefined)}`)
     }
     console.log(`${unmatched.length} unmatched trade(s) total, showing latest ${latest.length}`)
 }

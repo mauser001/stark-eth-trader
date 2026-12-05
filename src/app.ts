@@ -125,7 +125,8 @@ async function run() {
             resourceBounds: serializeResourceBounds(estimate.resourceBounds),
             expectedBuyAmount: quote.quote.buyAmount.toString(),
             estimatedSlippage: quote.quote.estimatedSlippage,
-            fallingKnifeCounter: !matchedBy && knifeCounter && quote.sell === fallingKnife.sell ? knifeCounter : undefined
+            fallingKnifeCounter: !matchedBy && knifeCounter && quote.sell === fallingKnife.sell ? knifeCounter : undefined,
+            trendGapAdjustment: !matchedBy ? quote.trendGapAdjustment : undefined
         }
         await addTransaction(newTx, quote.matchedTx)
     }

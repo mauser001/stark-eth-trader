@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { DATA_PATH } from "./transactions";
+import { TrendGapAdjustment } from "./types";
 
 // ---------------------------------------------------------------------------
 // aggregate report data: keeps historical stats for matched trade groups that
@@ -21,6 +22,7 @@ export type MatchedGroupSummary = {
     closingFeeKnown?: boolean,
     closingFeeEstimated?: boolean,
     matchedFallingKnifeCounter?: number,
+    trendGapAdjustments?: TrendGapAdjustment[],
 }
 
 export type ExternalTransfer = {

@@ -1,6 +1,6 @@
 // Bump APP_VERSION and the ?v= query param on the app.js script tag in index.html whenever this
 // file changes, so browsers don't keep serving a stale cached copy.
-const APP_VERSION = '11';
+const APP_VERSION = '12';
 
 const STORAGE_KEY = 'trader_viewer_password';
 const LAST_HASH_KEY = 'trader_last_trade_hash';
@@ -227,6 +227,9 @@ function renderTrades(trades, nextOpen) {
         const knifeDetail = Number.isInteger(counter) && counter > 1
             ? `<span class="status-detail">${t.status === 'closed' ? 'Matched falling knife' : 'Falling knife'}: ${counter}</span>`
             : '';
+        const trendDetail = (Array.isArray(t.trendGapAdjustments) ? t.trendGapAdjustments : [])
+            .filter(a => a && [a.openingGapBeforePermille, a.openingGapAfterPermille, a.multiplier, a.hourlyVolatility, a.logMove].every(Number.isFinite))
+            .map(a => `<span class="status-detail">Trend gap: ${(a.openingGapBeforePermille / 10).toFixed(1)}% → ${(a.openingGapAfterPermille / 10).toFixed(1)}% · ${a.multiplier.toFixed(2)}x · vol ${(a.hourlyVolatility * 100).toFixed(2)}%/h · move ${(Math.expm1(a.logMove) * 100).toFixed(1)}%</span>`).join('');
         const statusCell = t.status === 'closed'
             ? `<span class="${isLoss ? 'neg' : 'pos'}">${isLoss ? 'Loss' : 'Profit'}</span><span class="status-detail">${t.tradeCount} trade(s) · ${range}</span>`
             : `<span class="status-open">${isNextGoal ? 'Open · next goal' : 'Open'}</span>`;
@@ -236,7 +239,7 @@ function renderTrades(trades, nextOpen) {
             <td>${formatWei(t.sellAmount, 6)}</td>
             <td>${formatWei(t.buyAmount, 6)}</td>
             <td>${t.actualFees ? formatWei(t.actualFees, 6) : '-'}</td>
-            <td>${statusCell}${knifeDetail}</td>
+            <td>${statusCell}${knifeDetail}${trendDetail}</td>
             <td>${netCell}</td>
         `;
         body.appendChild(tr);
