@@ -138,6 +138,9 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
     if (!Number.isSafeInteger(failureSeed) || failureSeed < 0 || failureSeed > 0xffffffff)
         throw new Error('Failure seed must be an unsigned 32-bit integer');
     const defaults = localRequire('./conts');
+    const decayHours = options.decayHours ?? defaults.FALLING_KNIFE_DECAY_HOURS;
+    if (!Number.isFinite(decayHours) || decayHours < 0)
+        throw new Error('decayHours must be nonnegative and finite');
     for (const [name, value] of Object.entries({
         knifeTxCount: options.knifeTxCount ?? defaults.FALLING_KNIFE_TX_COUNT,
         knifeMatchCount: options.knifeMatchCount ?? defaults.FALLING_KNIFE_MATCH_COUNT,
@@ -168,7 +171,33 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
         TREND_GAP_VOL_DAYS: trendVolDays,
         TREND_GAP_MAX_MULT: options.trendMaxMult ?? defaults.TREND_GAP_MAX_MULT
     };
-    const settings = { ...options, failureRate, failureFee, failureSeed, knifeStrength: c.FALLING_KNIFE_STRENGTH,
+    const { closeTrendHistory, ...reportedOptions } = options;
+    for (const [name, value] of Object.entries({
+        closeTargetPermille: options.closeTargetPermille ?? 10,
+        batchMinutes: options.batchMinutes ?? 0,
+        batchQuoteLossBps: options.batchQuoteLossBps ?? 0
+    })) {
+        if (!Number.isSafeInteger(value) || value < (name === 'closeTargetPermille' ? 1 : 0)
+            || (name === 'batchQuoteLossBps' && value >= 10000))
+            throw new Error(`${name} must be a valid integer`);
+    }
+    if (options.closeTrend && !['strength', 'weakness'].includes(options.closeTrend))
+        throw new Error('Invalid closeTrend');
+    if (options.batchMode && !['never', 'always-ratio'].includes(options.batchMode))
+        throw new Error('Invalid batchMode');
+    if (options.batchDisableFallback !== undefined && typeof options.batchDisableFallback !== 'boolean')
+        throw new Error('batchDisableFallback must be boolean');
+    if (options.batchMaxLots !== undefined && (!Number.isSafeInteger(options.batchMaxLots) || options.batchMaxLots < 2))
+        throw new Error('batchMaxLots must be an integer of at least two');
+    if (options.batchMinRatioBps !== undefined &&
+        (!Number.isSafeInteger(options.batchMinRatioBps) || options.batchMinRatioBps < 0))
+        throw new Error('batchMinRatioBps must be a nonnegative integer');
+    if ((options.batchDisableFallback || options.batchMaxLots !== undefined || options.batchMinRatioBps !== undefined)
+        && options.batchMode !== 'always-ratio')
+        throw new Error('Batch constraints require batchMode always-ratio');
+    if ((options.batchMaxLots !== undefined || options.batchMinRatioBps > 0) && !options.batchDisableFallback)
+        throw new Error('Batch constraints require disabling the existing fallback');
+    const settings = { ...reportedOptions, failureRate, failureFee, failureSeed, decayHours, knifeStrength: c.FALLING_KNIFE_STRENGTH,
         buybackCap: c.FALLING_KNIFE_BUYBACK_CAP, sellPercent: c.SELL_PERCENT.toNumber(),
         knifeTxCount: c.FALLING_KNIFE_TX_COUNT, knifeMatchCount: c.FALLING_KNIFE_MATCH_COUNT,
         minBuybackMultiplier: options.minBuybackMultiplier ?? defaults.BUYBACK_MIN_MULTIPLIER, tradeDifference1000: c.TRADE_DIFFERENCE_1000.toNumber(),
@@ -203,13 +232,38 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
     // getQuote is deterministic offline, so a rejected (sell, quote ratio, counter) stays rejected
     // until the history (refresh) or the trend gap changes.
     const rejected = new Set();
-    const q = offlineQuotes(async request => {
+    let batchQuote = false;
+    const fetchQuote = async request => {
         const sell = request.sellTokenAddress, ratio = current[sell];
         if (!ratio) return [];
         const amount = request.sellAmount;
-        const buy = sell === 'eth' ? amount * ratio / 100000n : amount * 100000n / ratio;
+        let buy = sell === 'eth' ? amount * ratio / 100000n : amount * 100000n / ratio;
+        if (batchQuote) buy = buy * BigInt(10000 - (options.batchQuoteLossBps || 0)) / 10000n;
         return [{ sellAmount: amount, buyAmount: buy, gasFees: 0n, estimatedSlippage: options.slippage }];
-    }, c);
+    };
+    const q = offlineQuotes(fetchQuote, c);
+    const closeQuotes = new Map();
+    function closeQuote(difference) {
+        if (!closeQuotes.has(difference))
+            closeQuotes.set(difference, offlineQuotes(fetchQuote, {
+                ...c, TRADE_DIFFERENCE_1000: bn(difference), FALLING_KNIFE_BUYBACK_CAP: 1
+            }));
+        return closeQuotes.get(difference);
+    }
+    const trendRows = options.closeTrend ? [...(closeTrendHistory || []), ...rows] : [];
+    let trendIndex = -1;
+    let pendingClose;
+    function closeDifference(sell) {
+        if (!options.closeTrend) return options.closeTargetPermille;
+        const cutoff = current.ts - 24 * HOUR;
+        while (trendIndex + 1 < trendRows.length && trendRows[trendIndex + 1].ts <= cutoff) trendIndex++;
+        const reference = trendRows[trendIndex];
+        if (!reference || cutoff - reference.ts > 5 * 60000 || !reference.eth || !reference.strk
+            || !current.eth || !current.strk) return 10;
+        const move = markRatio(current) / markRatio(reference) - 1;
+        const strengthened = sell === 'strk' ? move < 0 : move > 0;
+        return (options.closeTrend === 'strength' ? strengthened : !strengthened && move !== 0) ? 12 : 10;
+    }
     // Everything here only depends on the trade history and balances, so it is computed once per trade
     // instead of once per quote row.
     function refresh() {
@@ -257,13 +311,14 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
             if (key !== trendKey) rejected.clear();
             trendKey = key;
         }
-        const counter = effectiveCounter(knife.counter, current.ts, lastOpening, options.decayHours);
+        const counter = effectiveCounter(knife.counter, current.ts, lastOpening, decayHours);
         if (current.ts - lastTrade >= options.cooldown * 1000) {
             for (const sell of ['strk', 'eth']) {
                 const plan = plans[sell];
                 if (!current[sell] || !plan) continue;
                 if (!plan.couldPass(current[sell])) continue;
-                const memo = `${sell}|${current[sell]}|${counter}`;
+                const difference = plan.matching ? closeDifference(sell) : undefined;
+                const memo = `${sell}|${current[sell]}|${counter}|${difference ?? ''}`;
                 if (rejected.has(memo)) continue;
                 const gap = gapFor(plan, sell, counter);
                 if (useOpeningFilter && sell === 'eth' && !plan.matching && plan.targetRaw !== undefined
@@ -277,9 +332,103 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
                     }
                     if (!filter(current.eth)) continue;
                 }
-                const data = await q.getQuote(sell, plan.amount, { address: 'offline' }, {}, plan.target,
-                    best, open, failedFees, maxFee, gap, trendGap, suppressLogs, settings.minBuybackMultiplier);
+                const quoteEngine = difference === undefined ? q : closeQuote(difference);
+                const floor = difference === undefined ? settings.minBuybackMultiplier : 1;
+                let data = await quoteEngine.getQuote(sell, plan.amount, { address: 'offline' }, {}, plan.target,
+                    best, options.batchMode === 'never' || options.batchDisableFallback ? [] : open,
+                    failedFees, maxFee, gap, trendGap, suppressLogs, floor);
+                if (plan.matching && data?.ratio && options.batchMode === 'always-ratio') {
+                    const eligible = [];
+                    for (const tx of open) {
+                        if (tx.sell === sell) continue;
+                        const amount = BigInt(tx.buyAmount);
+                        if (amount > (sell === 'eth' ? eth : strk)) continue;
+                        let quote;
+                        batchQuote = true;
+                        try {
+                            [quote] = await fetchQuote({ sellTokenAddress: sell, sellAmount: amount });
+                        } finally {
+                            batchQuote = false;
+                        }
+                        if (!quote || !quote.buyAmount) continue;
+                        const originalRatio = q.getTxRatio(tx.sell, bn(tx.sellAmount), bn(tx.buyAmount));
+                        const quoteRatio = q.getTxRatio(sell, bn(amount), bn(quote.buyAmount));
+                        if (!q.isGoodRatio(sell, originalRatio, quoteRatio)) continue;
+                        if (options.batchMinRatioBps) {
+                            const favorable = sell === 'strk' ? originalRatio : quoteRatio;
+                            const reference = sell === 'strk' ? quoteRatio : originalRatio;
+                            if (favorable.mul(10000).lt(reference.mul(bn(10000).add(options.batchMinRatioBps)))) continue;
+                        }
+                        eligible.push({ tx, ratio: originalRatio });
+                    }
+                    eligible.sort((a, b) => a.ratio.eq(b.ratio) ? 0
+                        : q.isGoodRatio(a.tx.sell, a.ratio, b.ratio) ? 1 : -1);
+                    let totalSell = 0n, totalBuy = 0n, fees = 0n, maxCounter = 1;
+                    const selected = [];
+                    for (const { tx } of eligible) {
+                        if (options.batchMaxLots !== undefined && selected.length >= options.batchMaxLots) break;
+                        if (totalSell + BigInt(tx.buyAmount) > (sell === 'eth' ? eth : strk)) continue;
+                        selected.push(tx);
+                        totalSell += BigInt(tx.buyAmount);
+                        totalBuy += BigInt(tx.sellAmount);
+                        fees += BigInt(tx.actualFees || 0);
+                        maxCounter = Math.max(maxCounter, tx.fallingKnifeCounter ?? 1);
+                        if (selected.length <= 1 || selected.length <= (data.matchedTx?.length ?? 0)) continue;
+                        const combined = { hash: 'combined', sell: tx.sell, sellAmount: totalBuy.toString(),
+                            buyAmount: totalSell.toString(), actualFees: fees.toString(), fallingKnifeCounter: maxCounter };
+                        const ratio = q.getTxRatio(combined.sell, bn(totalBuy), bn(totalSell));
+                        let batch;
+                        batchQuote = true;
+                        try {
+                            batch = await quoteEngine.getQuote(sell, bn(totalSell), { address: 'offline' }, {},
+                                ratio, combined, [], failedFees, maxFee, gap, trendGap, suppressLogs, floor);
+                        } finally {
+                            batchQuote = false;
+                        }
+                        if (batch?.wasMatch && batch.quote) data = { ...batch, matchedTx: selected.map(t => t.hash) };
+                    }
+                }
                 if (!data?.quote) { rejected.add(memo); continue; }
+                if (data.wasMatch && options.batchMinutes !== undefined) {
+                    if (!pendingClose || !open.some(t => t.hash === pendingClose.hash))
+                        pendingClose = { hash: data.matchedTx[0], since: current.ts };
+                    const eligible = [];
+                    for (const tx of options.waitOnly ? [] : open) {
+                        if (tx.sell === sell) continue;
+                        const amount = BigInt(tx.buyAmount);
+                        if (amount > (sell === 'eth' ? eth : strk)) continue;
+                        const ratio = q.getTxRatio(tx.sell, bn(tx.sellAmount), bn(tx.buyAmount));
+                        let individual;
+                        batchQuote = true;
+                        try {
+                            individual = await quoteEngine.getQuote(sell, bn(amount), { address: 'offline' }, {},
+                                ratio, tx, [], failedFees, maxFee, gap, trendGap, suppressLogs, floor);
+                        } finally {
+                            batchQuote = false;
+                        }
+                        if (individual?.wasMatch && individual.quote) eligible.push(tx);
+                    }
+                    const totalSell = eligible.reduce((sum, tx) => sum + BigInt(tx.buyAmount), 0n);
+                    if (eligible.length > 1 && totalSell <= (sell === 'eth' ? eth : strk)) {
+                        const totalBuy = eligible.reduce((sum, tx) => sum + BigInt(tx.sellAmount), 0n);
+                        const fees = eligible.reduce((sum, tx) => sum + BigInt(tx.actualFees || 0), 0n);
+                        const maxCounter = Math.max(1, ...eligible.map(tx => tx.fallingKnifeCounter ?? 1));
+                        const combined = { hash: 'combined', sell: eligible[0].sell, sellAmount: totalBuy.toString(),
+                            buyAmount: totalSell.toString(), actualFees: fees.toString(), fallingKnifeCounter: maxCounter };
+                        const ratio = q.getTxRatio(combined.sell, bn(totalBuy), bn(totalSell));
+                        let batch;
+                        batchQuote = true;
+                        try {
+                            batch = await quoteEngine.getQuote(sell, bn(totalSell), { address: 'offline' }, {},
+                                ratio, combined, [], failedFees, maxFee, gap, trendGap, suppressLogs, floor);
+                        } finally {
+                            batchQuote = false;
+                        }
+                        if (batch?.wasMatch && batch.quote) data = { ...batch, matchedTx: eligible.map(tx => tx.hash) };
+                    }
+                    if (data.matchedTx.length === 1 && current.ts - pendingClose.since < options.batchMinutes * 60000)
+                        continue;
+                }
                 const sa = BigInt(data.quote.sellAmount);
                 const buy = BigInt(data.quote.buyAmount) * fillFactor / 1000000n;
                 const nextEth = eth + (sell === 'eth' ? -sa : buy);
@@ -303,6 +452,7 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
                     return t;
                 });
                 originals.forEach(t => { t.matchedBy = hash; });
+                if (data.wasMatch) pendingClose = undefined;
                 hist.push({
                     hash, sell, timestamp: current.ts, status: 'SUCCEEDED',
                     sellAmount: (sell === 'eth' ? eth - nextEth : strk - nextStrk).toString(),
@@ -314,6 +464,10 @@ async function replay(trades, rows, options, values, marks, suppressLogs = true,
                 points.push(...trend.toRatioPoints([hist.at(-1)]));
                 events.push({ timestamp: current.ts, utc: new Date(current.ts).toISOString(), sell,
                     close: !!data.wasMatch, matchedPositions: originals.length,
+                    ...(data.wasMatch ? { matchedInheritedPositions: originals.filter(t => seedHashes.has(t.hash)).length,
+                        matchedHoldingHours: Array.from(originals, t =>
+                            Number.isFinite(t.timestamp) ? (current.ts - t.timestamp) / HOUR : null),
+                        sellAmount: units(sa) } : {}),
                     ...(data.wasMatch && pendingFailedFees > 0n ? { failedFeesIncludedSTRK: units(pendingFailedFees) } : {}),
                     counter, gapPerMille: gap.toNumber(), eth: units(nextEth), strk: units(nextStrk) });
                 eth = nextEth; strk = nextStrk;
@@ -424,6 +578,84 @@ function comparisonCases(suite, decayHours) {
     const cases = [{ name: 'current', decayHours: defaults.FALLING_KNIFE_DECAY_HOURS }, { name: `decay ${decayHours}h`, decayHours }];
     if (suite === 'current') return cases.slice(0, 1);
     if (suite === 'basic') return cases;
+    if (suite === 'close-research') return [
+        cases[0],
+        { name: 'close 0.8%', closeTargetPermille: 8 },
+        { name: 'close 1.2%', closeTargetPermille: 12 },
+        { name: 'close trend strength', closeTrend: 'strength' },
+        { name: 'close trend weakness', closeTrend: 'weakness' },
+        { name: 'batch 30m', batchMinutes: 30 },
+        { name: 'batch 60m', batchMinutes: 60 }
+    ];
+    if (suite === 'close-controls') return [
+        cases[0],
+        { name: 'batch 30m', batchMinutes: 30 },
+        { name: 'batch immediately', batchMinutes: 0 },
+        { name: 'wait only 30m', batchMinutes: 30, waitOnly: true },
+        { name: 'batch 30m / 0.5% depth loss', batchMinutes: 30, batchQuoteLossBps: 50 },
+        { name: 'immediate / 0.5% depth loss', batchMinutes: 0, batchQuoteLossBps: 50 },
+        { name: 'immediate / 1% depth loss', batchMinutes: 0, batchQuoteLossBps: 100 }
+    ];
+    if (suite === 'batch-comparison') return [
+        cases[0],
+        { name: 'never batch', batchMode: 'never' },
+        { name: 'always batch, profitable lots', batchMinutes: 0 },
+        { name: 'always batch, good ratios', batchMode: 'always-ratio' },
+        { name: 'good ratios / 0.5% depth loss', batchMode: 'always-ratio', batchQuoteLossBps: 50 },
+        { name: 'good ratios / 1% depth loss', batchMode: 'always-ratio', batchQuoteLossBps: 100 }
+    ];
+    if (suite === 'close-followup') return [
+        cases[0],
+        { name: 'good ratios', batchMode: 'always-ratio' },
+        { name: 'good ratios / 0.5% depth loss', batchMode: 'always-ratio', batchQuoteLossBps: 50 },
+        { name: 'good ratios / 1% depth loss', batchMode: 'always-ratio', batchQuoteLossBps: 100 },
+        { name: 'close trend weakness', closeTrend: 'weakness' },
+        { name: 'good ratios / close trend weakness', batchMode: 'always-ratio', closeTrend: 'weakness' }
+    ];
+    if (suite === 'batch-variants') {
+        const variants = [
+            { name: 'unlimited' },
+            { name: 'max 2 lots', batchMaxLots: 2 },
+            { name: 'max 3 lots', batchMaxLots: 3 },
+            { name: 'minimum 0.5% ratio margin', batchMinRatioBps: 50 }
+        ];
+        return [cases[0], ...[0, 100].flatMap(batchQuoteLossBps => variants.map(({ name, ...variant }) => ({
+            name: `${name} / ${batchQuoteLossBps / 100}% depth loss`,
+            batchMode: 'always-ratio', batchDisableFallback: true, batchQuoteLossBps, ...variant
+        })))];
+    }
+    if (suite === 'batch-buy-settings') {
+        const settings = [
+            { name: 'configured' },
+            { name: '1% openings', sellPercent: 1 },
+            { name: '0.6% base gap', tradeDifference1000: 6 },
+            { name: '8% trend threshold', trendMove1000: 80 }
+        ];
+        return [
+            cases[0],
+            ...settings.slice(1).map(({ name, ...variant }) => ({ name, ...variant })),
+            ...[0, 100].flatMap(batchQuoteLossBps => settings.map(({ name, ...variant }) => ({
+                name: `${name} / batch / ${batchQuoteLossBps / 100}% depth loss`,
+                batchMode: 'always-ratio', batchDisableFallback: true, batchQuoteLossBps, ...variant
+            })))
+        ];
+    }
+    if (suite === 'batch-interactions') {
+        const settings = [
+            { name: 'configured' },
+            { name: '0.6% base gap', tradeDifference1000: 6 },
+            { name: '8% trend threshold', trendMove1000: 80 },
+            { name: '0.6% gap / 8% trend', tradeDifference1000: 6, trendMove1000: 80 }
+        ];
+        return [
+            cases[0],
+            ...settings.slice(1).map(({ name, ...variant }) => ({ name, ...variant })),
+            ...[0, 50, 100].flatMap(batchQuoteLossBps => settings.map(({ name, ...variant }) => ({
+                name: `${name} / batch / ${batchQuoteLossBps / 100}% depth loss`,
+                batchMode: 'always-ratio', batchDisableFallback: true, batchQuoteLossBps, ...variant
+            })))
+        ];
+    }
     if (suite === 'tuning2') {
         const previous = comparisonCases('tuning', decayHours);
         const { name: _, ...configured } = previous.find(c => c.name === 'current');
@@ -601,7 +833,8 @@ function comparisonCases(suite, decayHours) {
             }
         return matrix;
     }
-    if (suite !== 'extended') throw new Error('--suite must be current, basic, extended, matrix, research, buyback, tuning or tuning2');
+    if (suite !== 'extended')
+        throw new Error('--suite must be current, basic, extended, matrix, research, buyback, tuning, tuning2, close-research, close-controls, batch-comparison, close-followup, batch-variants, batch-buy-settings or batch-interactions');
     cases.push(
         { name: 'knife +0.5pp', decayHours: 0, knifeStrength: 1 },
         { name: 'base buyback only', decayHours: 0, buybackCap: 1, minBuybackMultiplier: 1 },
@@ -861,7 +1094,7 @@ async function main(argv) {
             + `--failure-rate ${DEFAULT_FAILURE_RATE} --failure-fee-strk ${DEFAULT_FAILURE_FEE} --failure-seed ${DEFAULT_FAILURE_SEED}\n`
             + '--failure-seeds N (run N consecutive seeds starting at --failure-seed; default 1, maximum 1000)\n'
             + '--start DDMMYY (first day to replay, 00:00 UTC, e.g. 231026; later of --from and --start wins)\n'
-            + '--suite current|basic|extended|matrix|research|buyback|tuning|tuning2 (default basic; current = only the current config vs REAL;\n'
+            + '--suite current|basic|extended|matrix|research|buyback|tuning|tuning2|close-research|close-controls|batch-comparison|close-followup|batch-variants|batch-buy-settings|batch-interactions (default basic; current = only the current config vs REAL;\n'
             + '  matrix tests its listed combinations; research tests knife windows, trend and buyback targets;\n'
             + '  buyback compares higher general targets and knife caps; tuning and tuning2 explore the 1% and 2% candidates)\n'
             + '--shortlist FILE (matrix only: retain prior non-dominated and untested cases plus current)\n'
@@ -922,6 +1155,8 @@ async function main(argv) {
     const decayHours = numeric('decay-hours', 6);
     if (decayHours === 0) throw new Error('--decay-hours must be positive');
     const suite = a.suite || 'basic';
+    if (suite === 'close-research' || suite === 'close-followup')
+        common.closeTrendHistory = source.rows.filter(r => r.ts < rows[0].ts && r.ts >= rows[0].ts - 24 * HOUR - 5 * 60000);
     let cases = comparisonCases(suite, decayHours);
     if (a['full-matrix'] && (suite !== 'matrix' || a.shortlist))
         throw new Error('--full-matrix requires --suite matrix and cannot be combined with --shortlist');
@@ -1025,10 +1260,11 @@ async function main(argv) {
         if (changes) console.log(`Recorded ${changes} exclusion decisions in ${exclusionHistory.file}`);
     };
     if (!out) { recordExclusions(); return; }
+    const { closeTrendHistory: _closeTrendHistory, ...reportAssumptions } = common;
     const report = {
         start: new Date(rows[0].ts).toISOString(), end: new Date(rows.at(-1).ts).toISOString(),
         rows: rows.length, files: source.files, tradePath: path.resolve(tradePath), missing, gapsOver60s: gaps,
-        assumptions: common, sorting, ...(shortlist ? { shortlist } : {}),
+        assumptions: reportAssumptions, sorting, ...(shortlist ? { shortlist } : {}),
         ...(exclusionHistory ? { exclusionHistory } : {}),
         rating: { windowHours: 168, weights: { risk: 0.4, performance: 0.4, potential: 0.2 }, baseline: 'suite' },
         constants: Object.fromEntries(Object.entries(localRequire('./conts')).map(([k, v]) => [k, typeof v === 'bigint' ? v.toString() : v])),

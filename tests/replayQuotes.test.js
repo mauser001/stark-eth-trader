@@ -87,6 +87,22 @@ test('counter decay relaxes slowly, clamps at zero and re-arms after an opening'
     assert.equal(effectiveCounter(8, 60 * hour, 0, 0), 8);
 });
 
+test('omitted replay decay uses the configured default rather than disabling it', async () => {
+    const { decayHours, ...withoutDecay } = options;
+    const configured = require('../dist/conts').FALLING_KNIFE_DECAY_HOURS;
+    const rows = [
+        { ts: t0, eth: 120000000n, strk: null },
+        { ts: t0 + 60000, eth: 120000000n, strk: null }
+    ];
+    const implicit = await replay(seed, rows, withoutDecay);
+    const explicit = await replay(seed, rows, { ...withoutDecay, decayHours: configured });
+    const disabled = await replay(seed, rows, { ...withoutDecay, decayHours: 0 });
+    assert.deepEqual(implicit, explicit);
+    assert.equal(implicit.events[0].counter, 0);
+    assert.equal(disabled.events[0].counter, 1);
+    await assert.rejects(replay(seed, rows, { ...withoutDecay, decayHours: -1 }), /decayHours/);
+});
+
 test('research credit window changes the replayed knife counter', async () => {
     const history = [
         { ...seed[0], hash: 'credit', sell: 'strk', timestamp: t0 - 7200000, matchedBy: 'close' },
@@ -150,6 +166,236 @@ test('higher general buyback floor delays a close without changing the opening g
     await assert.rejects(replay(seed, rows, { ...options, minBuybackMultiplier: 0 }), /minBuybackMultiplier/);
 });
 
+test('independent close targets change closes without changing opening gaps', async () => {
+    const rows = [
+        { ts: t0, eth: null, strk: 98800000n },
+        { ts: t0 + 60000, eth: null, strk: 98200000n }
+    ];
+    const low = await replay(seed, rows, { ...options, closeTargetPermille: 8 });
+    const high = await replay(seed, rows, { ...options, closeTargetPermille: 12 });
+    assert.equal(low.events[0].timestamp, rows[0].ts);
+    assert.equal(high.events[0].timestamp, rows[1].ts);
+    const unknownTime = await replay([{ ...seed[0], timestamp: undefined }], rows,
+        { ...options, closeTargetPermille: 8 });
+    assert.deepEqual(unknownTime.events[0].matchedHoldingHours, [null]);
+    const baseline = await replay(seed, rows, { ...options, minBuybackMultiplier: 2, buybackCap: 2 });
+    const sameTarget = await replay(seed, rows, { ...options, minBuybackMultiplier: 2, buybackCap: 2, closeTargetPermille: 10 });
+    assert.deepEqual(sameTarget.events, baseline.events);
+    const opening = [
+        { ts: t0, eth: 120000000n, strk: null },
+        { ts: t0 + 60000, eth: 120000000n, strk: null }
+    ];
+    assert.deepEqual((await replay(seed, opening, { ...options, closeTargetPermille: 8 })).events,
+        (await replay(seed, opening, { ...options, closeTargetPermille: 12 })).events);
+});
+
+test('close trend uses only a recent 24-hour reference and reverses the control', async () => {
+    const rows = [
+        { ts: t0, eth: 98500000n, strk: 98500000n },
+        { ts: t0 + 60000, eth: 97500000n, strk: 97500000n }
+    ];
+    const history = [{ ts: t0 - 24 * 3600000, eth: 102000000n, strk: 102000000n }];
+    const strength = await replay(seed, rows, { ...options, closeTrend: 'strength', closeTrendHistory: history });
+    const weakness = await replay(seed, rows, { ...options, closeTrend: 'weakness', closeTrendHistory: history });
+    assert.equal(strength.events[0].timestamp, rows[1].ts);
+    assert.equal(weakness.events[0].timestamp, rows[0].ts);
+    const stale = await replay(seed, rows, { ...options, closeTrend: 'strength',
+        closeTrendHistory: [{ ...history[0], ts: history[0].ts - 6 * 60000 }] });
+    assert.equal(stale.events[0].timestamp, rows[0].ts);
+});
+
+test('batch waits for individually profitable lots or closes on the timeout', async () => {
+    const history = [
+        { ...seed[0], hash: 'first', buyAmount: wad(1000) },
+        { ...seed[0], hash: 'second', buyAmount: wad(980), timestamp: t0 - 3600000 }
+    ];
+    const rows = [
+        { ts: t0, eth: null, strk: 98000000n },
+        { ts: t0 + 10 * 60000, eth: null, strk: 96000000n }
+    ];
+    const batch = await replay(history, rows, { ...options, batchMinutes: 30 });
+    assert.equal(batch.events.length, 1);
+    assert.equal(batch.events[0].matchedPositions, 2);
+    assert.equal(batch.events[0].timestamp, rows[1].ts);
+    assert.deepEqual(batch.events[0].matchedHoldingHours.slice().sort((a, b) => a - b),
+        [1 + 1 / 6, 24 + 1 / 6]);
+    const timeoutRows = [rows[0], { ...rows[0], ts: t0 + 31 * 60000 }];
+    const timeout = await replay(history, timeoutRows, { ...options, batchMinutes: 30 });
+    assert.equal(timeout.events.length, 1);
+    assert.equal(timeout.events[0].matchedPositions, 1);
+    assert.equal(timeout.events[0].timestamp, timeoutRows[1].ts);
+    const failed = await replay(history, [...timeoutRows, { ...rows[0], ts: t0 + 32 * 60000 }],
+        { ...options, batchMinutes: 30, failureRate: 1, failureFee: .1 });
+    assert.deepEqual(failed.failedEvents.map(event => event.timestamp),
+        [t0 + 31 * 60000, t0 + 32 * 60000]);
+    const waitOnly = await replay(history, rows, { ...options, batchMinutes: 30, waitOnly: true });
+    assert.equal(waitOnly.events.length, 0);
+    const immediate = await replay(history, rows, { ...options, batchMinutes: 0 });
+    assert.equal(immediate.events[0].timestamp, rows[0].ts);
+    const depthRows = [rows[0], { ...rows[1], strk: 96800000n },
+        { ...rows[1], ts: t0 + 20 * 60000 }];
+    const normal = await replay(history, depthRows, { ...options, batchMinutes: 30 });
+    const depth = await replay(history, depthRows, { ...options, batchMinutes: 30, batchQuoteLossBps: 50 });
+    assert.equal(normal.events[0].timestamp, depthRows[1].ts);
+    assert.equal(depth.events[0].timestamp, depthRows[2].ts);
+    assert.equal(depth.events[0].matchedInheritedPositions, 2);
+});
+
+test('never batch disables the existing combined-close fallback', async () => {
+    const history = [1, 0].map(i => ({
+        ...seed[0], hash: `small-${i}`, timestamp: t0 - (i + 1) * 3600000,
+        sellAmount: '10000000000000000', buyAmount: wad(10)
+    }));
+    const rows = [
+        { ts: t0, eth: null, strk: 94500000n },
+        { ts: t0 + 60000, eth: null, strk: 90000000n }
+    ];
+    const current = await replay(history, rows, options);
+    const never = await replay(history, rows, { ...options, batchMode: 'never' });
+    assert.equal(current.events[0].matchedPositions, 2);
+    assert.equal(current.events[0].timestamp, rows[0].ts);
+    assert.equal(never.events[0].matchedPositions, 1);
+    assert.equal(never.events[0].timestamp, rows[1].ts);
+});
+
+test('individually profitable batches retain the highest lot close target', async () => {
+    const history = [
+        { ...seed[0], hash: 'large', fallingKnifeCounter: 1 },
+        { ...seed[0], hash: 'small', timestamp: t0 - 3600000, sellAmount: '100000000000000000',
+            buyAmount: '102500000000000000000', fallingKnifeCounter: 2 }
+    ];
+    const rows = [
+        { ts: t0, eth: null, strk: 99000000n },
+        { ts: t0 + 60000, eth: null, strk: 99000000n }
+    ];
+    const result = await replay(history, rows, { ...options, buybackCap: 2, batchMinutes: 0 });
+    assert.equal(result.events[0].matchedPositions, 1);
+});
+
+test('always batching good ratios can include a lot that is not individually profitable', async () => {
+    const history = [
+        { ...seed[0], hash: 'first', buyAmount: wad(1000) },
+        { ...seed[0], hash: 'second', buyAmount: wad(985), timestamp: t0 - 3600000 }
+    ];
+    const rows = [
+        { ts: t0, eth: null, strk: 98000000n },
+        { ts: t0 + 60000, eth: null, strk: 98000000n }
+    ];
+    const current = await replay(history, rows, options);
+    const profitable = await replay(history, rows, { ...options, batchMinutes: 0 });
+    const goodRatios = await replay(history, rows, { ...options, batchMode: 'always-ratio' });
+    assert.equal(current.events[0].matchedPositions, 1);
+    assert.equal(profitable.events[0].matchedPositions, 1);
+    assert.equal(goodRatios.events[0].matchedPositions, 2);
+    await assert.rejects(replay(history, rows, { ...options, batchMode: 'unknown' }), /batchMode/);
+});
+
+test('batch caps limit the largest qualifying batch and disable the fallback', async () => {
+    const history = [1000, 995, 990].map((amount, i) => ({
+        ...seed[0], hash: `lot-${i}`, buyAmount: wad(amount), balanceStrk: wad(5000),
+        timestamp: t0 - (3 - i) * 3600000
+    }));
+    const rows = [
+        { ts: t0, eth: null, strk: 96000000n },
+        { ts: t0 + 60000, eth: null, strk: 96000000n }
+    ];
+    const batch = { ...options, batchMode: 'always-ratio', batchDisableFallback: true };
+    assert.equal((await replay(history, rows, batch)).events[0].matchedPositions, 3);
+    assert.equal((await replay(history, rows, { ...batch, batchMaxLots: 2 })).events[0].matchedPositions, 2);
+    assert.equal((await replay(history, rows, { ...batch, batchMaxLots: 3 })).events[0].matchedPositions, 3);
+    await assert.rejects(replay(history, rows, { ...batch, batchMaxLots: 1 }), /batchMaxLots/);
+    await assert.rejects(replay(history, rows, { ...batch, batchDisableFallback: false, batchMaxLots: 2 }), /fallback/);
+});
+
+test('batch ratio margin includes the boundary and filters marginal STRK lots', async () => {
+    const history = [1100, 1005].map((amount, i) => ({
+        ...seed[0], hash: `lot-${i}`, buyAmount: wad(amount), balanceStrk: wad(5000),
+        timestamp: t0 - (2 - i) * 3600000
+    }));
+    const rows = [
+        { ts: t0, eth: null, strk: 100000000n },
+        { ts: t0 + 60000, eth: null, strk: 100000000n }
+    ];
+    const batch = { ...options, batchMode: 'always-ratio', batchDisableFallback: true };
+    assert.equal((await replay(history, rows, { ...batch, batchMinRatioBps: 50 })).events[0].matchedPositions, 2);
+    assert.equal((await replay(history, rows, { ...batch, batchMinRatioBps: 51 })).events[0].matchedPositions, 1);
+    await assert.rejects(replay(history, rows, { ...batch, batchMinRatioBps: -1 }), /batchMinRatioBps/);
+});
+
+test('batch constraints cannot be bypassed by the production fallback', async () => {
+    const history = [1, 0].map(i => ({
+        ...seed[0], hash: `small-${i}`, timestamp: t0 - (i + 1) * 3600000,
+        sellAmount: '10000000000000000', buyAmount: wad(10)
+    }));
+    const rows = [
+        { ts: t0, eth: null, strk: 94500000n },
+        { ts: t0 + 60000, eth: null, strk: 94500000n }
+    ];
+    assert.equal((await replay(history, rows, options)).events[0].matchedPositions, 2);
+    const constrained = await replay(history, rows, { ...options, batchMode: 'always-ratio',
+        batchDisableFallback: true, batchMinRatioBps: 1000 });
+    assert.equal(constrained.events.length, 0);
+});
+
+test('batch ratio margin filters marginal ETH lots in the opposite direction', async () => {
+    const history = [{ ...seed[0], matchedBy: 'initial' }];
+    const rows = [
+        { ts: t0, eth: null, strk: 90000000n },
+        { ts: t0 + 60000, eth: null, strk: 80000000n },
+        { ts: t0 + 120000, eth: 91000000n, strk: null }
+    ];
+    const batch = { ...options, batchMode: 'always-ratio', batchDisableFallback: true };
+    const unrestricted = await replay(history, rows, batch);
+    const margin = await replay(history, rows, { ...batch, batchMinRatioBps: 250 });
+    assert.equal(unrestricted.events.at(-1).matchedPositions, 2);
+    assert.equal(margin.events.at(-1).matchedPositions, 1);
+    assert.equal(margin.events.at(-1).sell, 'eth');
+});
+
+test('batching with the weakness target checks the combined trade against that target', async () => {
+    const history = [
+        { ...seed[0], hash: 'first', buyAmount: wad(1000) },
+        { ...seed[0], hash: 'second', buyAmount: wad(985), timestamp: t0 - 3600000 }
+    ];
+    const rows = [
+        { ts: t0, eth: 98000000n, strk: 98000000n },
+        { ts: t0 + 60000, eth: 97500000n, strk: 97500000n }
+    ];
+    const closeTrendHistory = [{ ts: t0 - 24 * 3600000, eth: 96000000n, strk: 96000000n }];
+    const base = await replay(history, rows, { ...options, batchMode: 'always-ratio' });
+    const combined = await replay(history, rows,
+        { ...options, batchMode: 'always-ratio', closeTrend: 'weakness', closeTrendHistory });
+    assert.equal(base.events[0].matchedPositions, 2);
+    assert.equal(combined.events[0].matchedPositions, 1);
+});
+
+test('always batching finds good-ratio lots even when the current fallback stops early', async () => {
+    const history = [1000, 1000, 900].map((ratio, i) => ({
+        ...seed[0], hash: `lot-${i}`, timestamp: t0 - (3 - i) * 3600000,
+        sellAmount: '10000000000000000', buyAmount: (BigInt(ratio) * 10n ** 16n).toString()
+    }));
+    const rows = [
+        { ts: t0, eth: null, strk: 94500000n },
+        { ts: t0 + 60000, eth: null, strk: 94500000n }
+    ];
+    const current = await replay(history, rows, options);
+    const always = await replay(history, rows, { ...options, batchMode: 'always-ratio' });
+    assert.equal(current.events.length, 0);
+    assert.equal(always.events[0].matchedPositions, 2);
+});
+
+test('always batching also combines closes that sell ETH', async () => {
+    const history = [{ ...seed[0], matchedBy: 'initial' }];
+    const rows = [
+        { ts: t0, eth: null, strk: 90000000n },
+        { ts: t0 + 60000, eth: null, strk: 80000000n },
+        { ts: t0 + 120000, eth: 105000000n, strk: null }
+    ];
+    const always = await replay(history, rows, { ...options, batchMode: 'always-ratio' });
+    assert.deepEqual(always.events.map(e => [e.sell, e.close, e.matchedPositions]),
+        [['strk', false, 0], ['strk', false, 0], ['eth', true, 2]]);
+});
+
 test('replay base gap changes both opening and buyback decisions', async () => {
     const opens = [
         { ts: t0, eth: 120000000n, strk: null },
@@ -183,6 +429,69 @@ test('three-times buyback floor and higher knife cap require longer reversals', 
         const result = await replay(history, rows, { ...options, ...variant });
         assert.equal(result.events[0].close, true);
         assert.equal(result.events[0].timestamp, rows[index].ts);
+    }
+});
+
+test('batch research suites pair each variation with its matching control', () => {
+    const variants = comparisonCases('batch-variants', 6);
+    assert.equal(variants[0].name, 'current');
+    assert.equal(variants.length, 9);
+    for (const loss of [0, 100]) {
+        const group = variants.filter(c => c.batchQuoteLossBps === loss);
+        assert.equal(group.length, 4);
+        assert(group.every(c => c.batchMode === 'always-ratio' && c.batchDisableFallback));
+        assert(group.some(c => c.batchMaxLots === 2));
+        assert(group.some(c => c.batchMaxLots === 3));
+        assert(group.some(c => c.batchMinRatioBps === 50));
+        assert(group.some(c => c.batchMaxLots === undefined && c.batchMinRatioBps === undefined));
+    }
+
+    const buyCases = comparisonCases('batch-buy-settings', 6);
+    assert.equal(buyCases[0].name, 'current');
+    assert.equal(buyCases.length, 12);
+    for (const [label, setting] of [
+        ['configured', {}],
+        ['1% openings', { sellPercent: 1 }],
+        ['0.6% base gap', { tradeDifference1000: 6 }],
+        ['8% trend threshold', { trendMove1000: 80 }]
+    ]) {
+        if (label !== 'configured') {
+            const { name, ...actual } = buyCases.find(c => c.name === label);
+            assert.deepEqual(actual, setting);
+        }
+        for (const loss of [0, 100]) {
+            const candidate = buyCases.find(c => c.name === `${label} / batch / ${loss / 100}% depth loss`);
+            const { name, batchMode, batchDisableFallback, batchQuoteLossBps, ...actual } = candidate;
+            assert.deepEqual(actual, setting);
+            assert.equal(batchMode, 'always-ratio');
+            assert.equal(batchDisableFallback, true);
+            assert.equal(batchQuoteLossBps, loss);
+        }
+    }
+});
+
+test('batch interactions compare both settings alone and together at each depth', () => {
+    const cases = comparisonCases('batch-interactions', 6);
+    assert.equal(cases[0].name, 'current');
+    assert.equal(cases.length, 16);
+    for (const [label, setting] of [
+        ['configured', {}],
+        ['0.6% base gap', { tradeDifference1000: 6 }],
+        ['8% trend threshold', { trendMove1000: 80 }],
+        ['0.6% gap / 8% trend', { tradeDifference1000: 6, trendMove1000: 80 }]
+    ]) {
+        if (label !== 'configured') {
+            const { name, ...actual } = cases.find(c => c.name === label);
+            assert.deepEqual(actual, setting);
+        }
+        for (const loss of [0, 50, 100]) {
+            const candidate = cases.find(c => c.name === `${label} / batch / ${loss / 100}% depth loss`);
+            const { name, batchMode, batchDisableFallback, batchQuoteLossBps, ...actual } = candidate;
+            assert.deepEqual(actual, setting);
+            assert.equal(batchMode, 'always-ratio');
+            assert.equal(batchDisableFallback, true);
+            assert.equal(batchQuoteLossBps, loss);
+        }
     }
 });
 
@@ -296,6 +605,27 @@ test('research CLI saves resolved settings for each seed without matrix exclusio
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('close-followup CLI warms the weakness signal with pre-start quotes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-close-followup-'));
+    try {
+        const trades = path.join(dir, 'trades.json'), out = path.join(dir, 'report.json');
+        fs.writeFileSync(trades, JSON.stringify(seed));
+        fs.writeFileSync(path.join(dir, 'quotes-2026-10.csv'),
+            `ts,strkToEth,ethToStrk\n${t0 - 24 * 3600000},96000000,96000000\n`
+            + `${t0},98500000,98500000\n${t0 + 60000},97500000,97500000\n`);
+        const cli = spawnSync(process.execPath, [
+            path.resolve(__dirname, '..', 'scripts', 'replayQuotes.cjs'),
+            '--suite', 'close-followup', '--workers', '1', '--failure-rate', '0',
+            '--quotes', dir, '--trades', trades, '--out', out, '--from', new Date(t0).toISOString()
+        ], { encoding: 'utf8', timeout: 30000 });
+        assert.equal(cli.status, 0, cli.stderr);
+        const results = JSON.parse(fs.readFileSync(out, 'utf8')).results;
+        assert.equal(results.find(r => r.name === 'current').events[0].timestamp, t0);
+        assert.equal(results.find(r => r.name === 'close trend weakness').events[0].timestamp, t0 + 60000);
+        assert(results.some(r => r.name === 'good ratios / close trend weakness'));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('CSV reader combines months, preserves absent directions and rejects invalid rows', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quote-replay-'));
     try {
@@ -351,6 +681,9 @@ test('replay matches a new position once, stays causal and never changes the see
     assert.equal(full.opens, 1);
     assert.equal(full.closes, 1);
     assert.equal(full.newPositionsLeft, 0);
+    const opened = full.events.find(event => !event.close);
+    const closed = full.events.find(event => event.close);
+    assert.deepEqual(closed.matchedHoldingHours, [(closed.timestamp - opened.timestamp) / 3600000]);
     assert.deepEqual(prefix.events, full.events.filter(t => t.timestamp <= rows[1].ts));
     assert.equal(JSON.stringify(seed), original);
 });

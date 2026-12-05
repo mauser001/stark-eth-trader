@@ -229,6 +229,80 @@ factor. The base gap changes opening and buyback targets *and* trend scaling,
 so those cases are not buyback-only comparisons. This suite is replay-only,
 does not use matrix exclusions or shortlists, and has suite-relative ratings.
 
+For experimental counter-trade rules, without changing the live bot:
+
+```powershell
+npm run replay-quotes-prod -- --suite close-research --workers 4 --failure-seeds 10
+```
+
+The suite compares current with fixed 0.8% and 1.2% close targets, a 1.2%
+target when the token being sold strengthened over 24 hours (and the inverse
+weakness control), and 30- and 60-minute close-batching waits. The trend
+reference is the latest quote at or before 24 hours ago, at most five minutes
+old; both directions must be present at reference and decision, otherwise
+the current 1% target applies. Quotes before the replay start provide warm-up.
+The targets do not alter opening gaps. All trend variants use the current 1%
+target when the condition is false.
+
+The batch variants wait after a close is first eligible, but still permit
+openings. They combine only positions individually eligible at the current
+quote, subject to balance and a combined profitability check. Existing
+production combining remains enabled. At the deadline the best eligible
+close executes at the next available quote; if price has moved away it waits
+until a close qualifies again. Failed attempts retain the waiting deadline.
+Counterfactual batch quotes reuse the logged size-independent ratio, so any
+batching advantage is particularly sensitive to market depth and execution.
+These variants require more code than parameter-only changes and are research
+models, not a live implementation or a recommendation.
+
+`--suite close-controls` compares the 30-minute batch with immediate
+batching, a 30-minute wait without new batching, and a 30-minute batch
+whose quote is 0.5% worse than the recorded size-independent ratio. It also
+tests immediate batching at 0.5% and 1% worse. The extra loss applies both to
+each candidate lot's profitability check and the combined quote, and is a
+sensitivity assumption, not measured market depth.
+Saved close events include the number of inherited positions, sell amount and
+`matchedHoldingHours` for each closed lot (null if its opening timestamp is
+unknown). These durations exclude lots still open at the replay's end.
+
+`--suite batch-comparison` compares the current fallback with never batching,
+immediate batching of individually profitable lots, and immediate batching
+of lots with a good raw quote ratio. The last variant considers lots from
+best to worst entry ratio and executes the largest affordable qualifying
+prefix whose combined quote passes the existing profit and fee checks;
+individual lots need not be profitable after costs. It also tests that rule
+with 0.5% and 1% worse batch quotes. Existing fallback batching is retained
+in the always variants. These cases retain the current best-lot selection
+and affordability gate, so they do not search all possible batches. All use
+the configured knife decay unless explicitly overridden. None of these replay
+rules changes the live bot.
+
+`--suite close-followup` compares current, good-ratio batching with 0%, 0.5%
+and 1% batch quote losses, the weakness-conditioned close target, and the two
+rules combined. The trend cases use the same pre-start quote warm-up as
+`close-research`.
+
+`--suite batch-variants` compares an unlimited good-ratio batch with maximum
+two or three lots and a minimum 0.5% favorable ratio margin for each lot.
+It tests each at the recorded ratio and with a hypothetical 1% worse batch
+quote. For these variants the existing fallback is disabled, so it cannot
+bypass the lot cap or margin. The margin applies to the quote used for
+candidate checks, including any hypothetical batch quote loss; individual
+closes do not need to satisfy it.
+
+`--suite batch-buy-settings` compares current, 1% opening size, a 0.6% base
+gap, and an 8% trend threshold, each without proactive batching and with
+unlimited good-ratio batching at zero or 1% assumed quote loss. The new
+batching cases disable the existing fallback; the non-proactive cases retain
+it. Opening size affects both sell directions, and the base gap also changes
+close targets. All variants retain the current affordability gate.
+
+`--suite batch-interactions` compares the configured, 0.6% base gap, 8% trend,
+and combined 0.6% gap / 8% trend settings, each with its existing fallback
+and with proactive good-ratio batching at 0%, 0.5%, and 1% hypothetical batch
+quote loss. Proactive cases disable the fallback. The depth losses are
+sensitivities, not measurements of market impact.
+
 Matrix runs automatically maintain `quote-replay-exclusions.jsonl` beside
 `TRADE_FILE`, even without `--save`. After a run, a case is excluded from subsequent
 matrix runs if another case is no worse on all five metrics below and materially
