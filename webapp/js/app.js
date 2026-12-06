@@ -1,6 +1,6 @@
 // Bump APP_VERSION and the ?v= query param on the app.js script tag in index.html whenever this
 // file changes, so browsers don't keep serving a stale cached copy.
-const APP_VERSION = '12';
+const APP_VERSION = '13';
 
 const STORAGE_KEY = 'trader_viewer_password';
 const LAST_HASH_KEY = 'trader_last_trade_hash';
@@ -60,11 +60,14 @@ function showLogin(message) {
     document.getElementById('login-error').textContent = message || '';
 }
 
-function renderCurrent(current) {
-    if (!current) return;
-    document.getElementById('balance-eth').textContent = formatWei(current.eth) + ' ETH';
-    document.getElementById('balance-strk').textContent = formatWei(current.strk) + ' STRK';
-    document.getElementById('last-updated').textContent = 'Last trade: ' + formatDate(current.timestamp);
+function renderCurrent(current, openTrades) {
+    if (current) {
+        document.getElementById('balances').textContent = formatWei(current.eth) + ' ETH / ' + formatWei(current.strk) + ' STRK';
+        document.getElementById('last-updated').textContent = 'Last trade: ' + formatDate(current.timestamp);
+    }
+    document.getElementById('open-trades').textContent = openTrades ? String(openTrades.count) : '-';
+    document.getElementById('latest-open-trade').textContent = openTrades && openTrades.latestTimestamp != null
+        ? 'Latest: ' + formatDate(openTrades.latestTimestamp) : '';
 }
 
 let balancesChart, dailyChart;
@@ -250,7 +253,7 @@ let latestData = null;
 
 function render(data) {
     latestData = data;
-    renderCurrent(data.current);
+    renderCurrent(data.current, data.openTrades);
     renderBalancesChart(data.balances || [], data.turningPoints || [], data.progress);
     renderDailyChart(data.dailyMatched || []);
     renderTrades(data.trades || [], data.nextOpen);
@@ -284,6 +287,8 @@ async function pollForNewTrade() {
         if (data.current && data.current.hash !== lastSeenHash) {
             localStorage.setItem(LAST_HASH_KEY, data.current.hash);
             render(data);
+        } else {
+            renderCurrent(data.current, data.openTrades);
         }
     } catch (e) {
         // ignore transient poll failures, next interval will retry

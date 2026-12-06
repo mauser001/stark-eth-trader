@@ -13,12 +13,15 @@ import { QuoteData, TxData } from './types';
 import { notifyRunSucceeded, restartEthernetAdapterIfNetworkIssue } from './ethernet';
 import { flushQuoteLog } from './quoteLog';
 import { logStartup } from './startupLog';
+import { reportOpenTradesToWebapp } from './webReport';
 
 const useTestnet = process.env.USE_TESTNET === 'true'
 const chainId = useTestnet ? constants.StarknetChainId.SN_SEPOLIA : constants.StarknetChainId.SN_MAIN
 const nodeUrl = process.env.NODE_RPC || provider.getDefaultNodeUrl(useTestnet ? constants.NetworkName.SN_SEPOLIA : constants.NetworkName.SN_MAIN)
 const avnuOptions: AvnuOptions = { baseUrl: useTestnet ? 'https://goerli.api.avnu.fi' : 'https://starknet.api.avnu.fi' }
 let latestBlock = 0
+let openTradesSynced = false
+let openTradesSyncInProgress = false
 
 async function run() {
     console.log(`${new Date().toLocaleString()} run useTestnet: ${useTestnet}, chainId: ${chainId}`)
@@ -27,8 +30,15 @@ async function run() {
 
     // First let's get the latest transactions
     const { finished, tx, unMatched, latest, maxFee, fallingKnife, trendGap } = await checkTransactions(provider, account)
-    if (!finished || !tx || !fallingKnife) {
+    if (!finished || !tx || !fallingKnife || !unMatched) {
         return
+    }
+    if (!openTradesSynced && !openTradesSyncInProgress) {
+        openTradesSyncInProgress = true
+        void reportOpenTradesToWebapp(unMatched.filter(t => t.hash !== 'initial')).then(succeeded => {
+            openTradesSynced = succeeded
+            openTradesSyncInProgress = false
+        })
     }
     if (!latestBlock || latestBlock <= (latest?.block ?? 0) + 1) {
         latestBlock = await getBlock(provider)

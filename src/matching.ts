@@ -166,9 +166,11 @@ export function computeMatchGroupTotals(trades: ReportTransaction[], fallbackFee
     const closingFeeStrk = closingTrade.actualFees ?? (fallbackFeeStrk ?? BigNumber.from(0))
     const txFeesEth = closingFeeInEth(trades, closingFeeStrk)
     const trendGapAdjustments = trades.slice(0, -1).flatMap(t => t.trendGapAdjustment ? [t.trendGapAdjustment] : [])
-    return { soldEth, boughtEth, txFeesEth, closingFeeKnown, closingFeeEstimated, failedFeesEth,
+    return {
+        soldEth, boughtEth, txFeesEth, closingFeeKnown, closingFeeEstimated, failedFeesEth,
         matchedFallingKnifeCounter: getMatchedFallingKnifeCounter(trades),
-        trendGapAdjustments: trendGapAdjustments.length ? trendGapAdjustments : undefined }
+        trendGapAdjustments: trendGapAdjustments.length ? trendGapAdjustments : undefined
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +274,10 @@ export function buildWebTradeEntries(transactions: ReportTransaction[], fallback
         })
 }
 
+export function buildOpenTradeSummary(transactions: TxData[]): { count: number, latestTimestamp: number | null } {
+    return { count: transactions.length, latestTimestamp: transactions.at(-1)?.timestamp ?? null }
+}
+
 // the open trade the bot works on next (picked by getBestTx), as a web entry. The webapp shows it
 // below the last 100 trades when none of those is open, so the current goal is always visible.
 export function buildNextOpenTrade(transactions: ReportTransaction[], bestOpenHash: string | undefined, fallbackFeeStrk?: BigNumber): WebTradeEntry | null {
@@ -343,6 +349,19 @@ export interface ProgressSeries {
 const EXTERNAL_ETH = BigNumber.from(10).pow(16)
 const EXTERNAL_STRK = BigNumber.from(100).mul(BigNumber.from(10).pow(18))
 
+function tradeBalanceEffect(t: ReportTransaction): { eth: BigNumber, strk: BigNumber } {
+    return t.isSellingEth
+        ? { eth: t.sellAmount.mul(-1), strk: t.buyAmount }
+        : { eth: t.buyAmount, strk: t.sellAmount.mul(-1) }
+}
+
+export function inferExternalTransfer(previous: ReportTransaction, current: ReportTransaction): { eth: BigNumber, strk: BigNumber } | undefined {
+    const effect = tradeBalanceEffect(current)
+    const eth = current.balanceEth.sub(previous.balanceEth).sub(effect.eth)
+    const strk = current.balanceStrk.sub(previous.balanceStrk).sub(effect.strk)
+    return eth.abs().gt(EXTERNAL_ETH) || strk.abs().gt(EXTERNAL_STRK) ? { eth, strk } : undefined
+}
+
 // A raw balance snapshot also contains the open (not yet matched) positions: an open eth sell
 // is eth missing and strk surplus, so snapshots taken with a different open inventory can't be
 // compared directly. Subtracting the open positions and external deposits leaves only what
@@ -358,10 +377,6 @@ export function buildProgressSeries(transactions: ReportTransaction[]): Progress
         g.trades.forEach(t => closesAt.set(t.hash, closeIndex))
     }
 
-    const effect = (t: ReportTransaction) => t.isSellingEth
-        ? { eth: t.sellAmount.mul(-1), strk: t.buyAmount }
-        : { eth: t.buyAmount, strk: t.sellAmount.mul(-1) }
-
     let externalEth = BigNumber.from(0)
     let externalStrk = BigNumber.from(0)
     let openEth = BigNumber.from(0)
@@ -369,19 +384,16 @@ export function buildProgressSeries(transactions: ReportTransaction[]): Progress
     const endOfDay = new Map<string, ProgressPoint>()
     transactions.forEach((t, i) => {
         if (i > 0) {
-            const e = effect(t)
-            const prev = transactions[i - 1]
-            const residualEth = t.balanceEth.sub(prev.balanceEth).sub(e.eth)
-            const residualStrk = t.balanceStrk.sub(prev.balanceStrk).sub(e.strk)
-            if (residualEth.abs().gt(EXTERNAL_ETH) || residualStrk.abs().gt(EXTERNAL_STRK)) {
-                externalEth = externalEth.add(residualEth)
-                externalStrk = externalStrk.add(residualStrk)
+            const external = inferExternalTransfer(transactions[i - 1], t)
+            if (external) {
+                externalEth = externalEth.add(external.eth)
+                externalStrk = externalStrk.add(external.strk)
             }
         }
         const closeIndex = closesAt.get(t.hash)
         // trades of a group that closes later (or never) are open; the closing trade itself never is
         if (closeIndex === undefined || closeIndex > i) {
-            const e = effect(t)
+            const e = tradeBalanceEffect(t)
             openEth = openEth.add(e.eth)
             openStrk = openStrk.add(e.strk)
         }
@@ -389,7 +401,7 @@ export function buildProgressSeries(transactions: ReportTransaction[]): Progress
         if (closing) {
             for (const g of closing.trades) {
                 if (g.hash === t.hash) continue
-                const e = effect(g)
+                const e = tradeBalanceEffect(g)
                 openEth = openEth.sub(e.eth)
                 openStrk = openStrk.sub(e.strk)
             }

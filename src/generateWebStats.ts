@@ -1,7 +1,7 @@
 import { BigNumber } from "@ethersproject/bignumber";
 import { getTransactionData } from "./transactions";
 import { loadArchivedTransactions } from "./archives";
-import { ReportTransaction, buildBalanceTurningPoints, buildMatchedEntries, buildNextOpenTrade, buildWebProgress, buildWebTradeEntries, dayKey, getAverageActualFeesStrk, toReportTransactions } from "./matching";
+import { ReportTransaction, buildBalanceTurningPoints, buildMatchedEntries, buildNextOpenTrade, buildOpenTradeSummary, buildWebProgress, buildWebTradeEntries, dayKey, getAverageActualFeesStrk, toReportTransactions } from "./matching";
 import { getAggregateData } from "./aggregate";
 import { TxData } from "./types";
 import { getBestTx } from "./quote";
@@ -20,7 +20,7 @@ async function seed() {
     for (const t of loadArchivedTransactions()) byHash.set(t.hash, t)
     const live = await getTransactionData()
     for (const t of live) byHash.set(t.hash, t)
-    const liveOpen = live.filter(t => !t.matchedBy)
+    const liveOpen = live.filter(t => t.hash !== 'initial' && !t.matchedBy)
     const transactions = toReportTransactions(Array.from(byHash.values()))
     if (!transactions.length) {
         console.log('no transactions found')
@@ -57,6 +57,7 @@ async function seed() {
 
     const progress = buildWebProgress(transactions)
     const nextOpen = buildNextOpenTrade(transactions, getBestTx(liveOpen)?.hash, fallbackFeeStrk)
+    const openTrades = buildOpenTradeSummary(liveOpen)
 
     const last = transactions[transactions.length - 1]
     const current = { eth: last.balanceEth.toString(), strk: last.balanceStrk.toString(), timestamp: last.date.getTime(), hash: last.hash }
@@ -64,7 +65,7 @@ async function seed() {
     const res = await fetch(WEBAPP_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Report-Secret': WEBAPP_SECRET },
-        body: JSON.stringify({ seed: { current, balances, trades, dailyMatched, turningPoints, progress, nextOpen } })
+        body: JSON.stringify({ seed: { current, balances, trades, dailyMatched, turningPoints, progress, nextOpen, openTrades } })
     })
     const text = await res.text().catch(() => '')
     // ingest.php always replies with json - anything else means the request never actually

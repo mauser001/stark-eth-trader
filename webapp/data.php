@@ -22,4 +22,5 @@ echo json_encode([
     'turningPoints' => read_json_file("$dataDir/turning_points.json", []),
     'progress' => read_json_file("$dataDir/progress.json", ['points' => []]),
     'nextOpen' => read_json_file("$dataDir/next_open.json", null),
+    'openTrades' => read_json_file("$dataDir/open_trades.json", null),
 ]);

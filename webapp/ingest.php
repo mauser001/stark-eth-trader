@@ -72,6 +72,11 @@ function validate_daily_entry($d): bool {
     return is_array($d) && is_date_string($d['date'] ?? null) && is_wei_string($d['netEth'] ?? null) && is_int($d['tradeCount'] ?? null);
 }
 
+function validate_open_trades($o): bool {
+    if (!is_array($o) || !is_int($o['count'] ?? null) || $o['count'] < 0 || !array_key_exists('latestTimestamp', $o)) return false;
+    return $o['latestTimestamp'] === null || ($o['count'] > 0 && is_timestamp($o['latestTimestamp']));
+}
+
 function validate_turning_point($p): bool {
     return is_array($p) && is_date_string($p['date'] ?? null) && is_direction_string($p['direction'] ?? null)
         && (!isset($p['diffEth']) || is_wei_string($p['diffEth']))
@@ -101,6 +106,7 @@ if (isset($body['seed'])) {
     foreach ($seed['turningPoints'] ?? [] as $p) if (!validate_turning_point($p)) fail(400, 'invalid seed.turningPoints entry');
     if (isset($seed['progress']) && !validate_progress($seed['progress'])) fail(400, 'invalid seed.progress');
     if (isset($seed['nextOpen']) && (!validate_trade($seed['nextOpen']) || $seed['nextOpen']['status'] !== 'open')) fail(400, 'invalid seed.nextOpen');
+    if (isset($seed['openTrades']) && !validate_open_trades($seed['openTrades'])) fail(400, 'invalid seed.openTrades');
 
     $balances = array_slice($seed['balances'] ?? [], -MAX_BALANCE_POINTS);
     $trades = array_slice($seed['trades'] ?? [], -MAX_TRADES);
@@ -112,6 +118,7 @@ if (isset($body['seed'])) {
     write_json_file_atomic("$dataDir/turning_points.json", $seed['turningPoints'] ?? []);
     if (isset($seed['progress'])) write_json_file_atomic("$dataDir/progress.json", $seed['progress']);
     write_json_file_atomic("$dataDir/next_open.json", $seed['nextOpen'] ?? null);
+    write_json_file_atomic("$dataDir/open_trades.json", $seed['openTrades'] ?? null);
 
     echo json_encode(['ok' => true, 'seeded' => true]);
     exit;
@@ -120,6 +127,8 @@ if (isset($body['seed'])) {
 // -----------------------------------------------------------------------
 // incremental per-trade update
 // -----------------------------------------------------------------------
+if (array_key_exists('openTrades', $body) && !validate_open_trades($body['openTrades'])) fail(400, 'invalid openTrades');
+
 if (isset($body['current'])) {
     if (!validate_current($body['current'])) fail(400, 'invalid current');
     write_json_file_atomic("$dataDir/current.json", $body['current']);
@@ -173,6 +182,10 @@ if (isset($body['progress'])) {
 if (array_key_exists('nextOpen', $body)) {
     if ($body['nextOpen'] !== null && (!validate_trade($body['nextOpen']) || $body['nextOpen']['status'] !== 'open')) fail(400, 'invalid nextOpen');
     write_json_file_atomic("$dataDir/next_open.json", $body['nextOpen']);
+}
+
+if (array_key_exists('openTrades', $body)) {
+    write_json_file_atomic("$dataDir/open_trades.json", $body['openTrades']);
 }
 
 echo json_encode(['ok' => true]);

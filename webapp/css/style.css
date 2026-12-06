@@ -180,13 +180,15 @@ header h1 {
 }
 
 .cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 14px;
   margin-bottom: 24px;
 }
 
 .card {
+  flex: 1 1 auto;
+  min-width: 0;
   background: var(--panel);
   border: 1px solid var(--panel-border);
   border-radius: 12px;
@@ -201,6 +203,7 @@ header h1 {
 .card-value {
   font-size: 26px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .panel {

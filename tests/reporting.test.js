@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
-const { toReportTransactions, buildWebTradeEntries, buildNextOpenTrade, computeMatchGroupTotals } = require('../dist/matching');
+const { toReportTransactions, buildWebTradeEntries, buildNextOpenTrade, buildOpenTradeSummary, computeMatchGroupTotals, inferExternalTransfer } = require('../dist/matching');
 
 const reportEnv = {
     SELL_PERCENT: '1', TRADE_DIFFERENCE_1000: '10',
@@ -93,6 +93,65 @@ test('a closer without a reverse matchedBy link is still closed, never a next go
     assert.equal(buildNextOpenTrade(txs, 'closer'), null);
 });
 
+test('open trade summary uses unmatched raw transactions, not only the last 100 entries', () => {
+    const raw = [
+        trade('initial', 1000),
+        trade('old-open', 2000),
+        trade('latest-open', 3000),
+        trade('dangling', 4000, { matchedBy: 'archived' })
+    ];
+    for (let i = 0; i < 100; i++) {
+        raw.push(trade(`opener-${i}`, 5000 + i * 2, { matchedBy: `closer-${i}` }));
+        raw.push(trade(`closer-${i}`, 5001 + i * 2, { matchedBy: `opener-${i}`, sell: 'strk' }));
+    }
+    const entries = buildWebTradeEntries(toReportTransactions(raw));
+    assert.ok(entries.slice(-100).every(t => t.status === 'closed'));
+    const open = raw.filter(t => t.hash !== 'initial' && !t.matchedBy);
+    assert.deepEqual(buildOpenTradeSummary(open), { count: 2, latestTimestamp: 3000 });
+    assert.deepEqual(buildOpenTradeSummary([]), { count: 0, latestTimestamp: null });
+    assert.deepEqual(buildOpenTradeSummary([trade('missing-time', undefined), trade('latest', 3000)]), { count: 2, latestTimestamp: 3000 });
+    assert.deepEqual(buildOpenTradeSummary([trade('missing-time', undefined)]), { count: 1, latestTimestamp: null });
+});
+
+test('dashboard renders balances and the latest open trade, including empty and unavailable summaries', () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'webapp', 'js', 'app.js'), 'utf8');
+    const elements = Object.fromEntries(['balances', 'last-updated', 'open-trades', 'latest-open-trade'].map(id => [id, { textContent: '' }]));
+    const context = {
+        document: { getElementById: id => elements[id] },
+        formatWei: String, formatDate: String
+    };
+    vm.createContext(context);
+    vm.runInContext(source.slice(source.indexOf('function renderCurrent('), source.indexOf('let balancesChart')), context);
+    context.renderCurrent({ eth: '10', strk: '20', timestamp: 100 }, { count: 2, latestTimestamp: 50 });
+    assert.equal(elements.balances.textContent, '10 ETH / 20 STRK');
+    assert.equal(elements['open-trades'].textContent, '2');
+    assert.equal(elements['latest-open-trade'].textContent, 'Latest: 50');
+    context.renderCurrent(null, { count: 0, latestTimestamp: null });
+    assert.equal(elements['open-trades'].textContent, '0');
+    assert.equal(elements['latest-open-trade'].textContent, '');
+    context.renderCurrent(null, null);
+    assert.equal(elements['open-trades'].textContent, '-');
+});
+
+test('polling refreshes the open trade summary even when the last trade hash is unchanged', async () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'webapp', 'js', 'app.js'), 'utf8');
+    let updated;
+    const context = {
+        storedPassword: 'password',
+        document: { hidden: false },
+        fetchData: async () => ({ current: { hash: 'same' }, openTrades: { count: 1, latestTimestamp: 1000 } }),
+        localStorage: { getItem: () => 'same' },
+        LAST_HASH_KEY: 'hash',
+        renderCurrent: (current, summary) => { updated = summary; },
+        render: () => { throw new Error('should not rerender charts'); }
+    };
+    vm.createContext(context);
+    vm.runInContext(source.slice(source.indexOf('async function pollForNewTrade()'), source.indexOf('// alerts were removed')), context);
+    await context.pollForNewTrade();
+    assert.equal(updated.count, 1);
+    assert.equal(updated.latestTimestamp, 1000);
+});
+
 function render(trades, nextOpen) {
     const rows = [];
     const source = fs.readFileSync(path.join(__dirname, '..', 'webapp', 'js', 'app.js'), 'utf8');
@@ -171,6 +230,149 @@ test('console reports show applied and matched counters, including archived summ
         fs.rmSync(aggregatePath, { force: true });
         fs.rmdirSync(dir);
     }
+});
+
+test('overview lists recorded transfers and excludes only those in the balance comparison', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trader-overview-test-'));
+    const tradesPath = path.join(dir, 'trades.json');
+    const aggregatePath = path.join(dir, 'aggregate.json');
+    try {
+        fs.writeFileSync(tradesPath, JSON.stringify([
+            trade('first', 1000),
+            trade('last', 3000, { balanceEth: '12000000000000000000', balanceStrk: '26000000000000000000' })
+        ]));
+        const run = () => execFileSync(process.execPath, [path.join(__dirname, '..', 'dist', 'reporting.js'), 'overview'], {
+            encoding: 'utf8', env: { ...process.env, ...reportEnv, TRADE_FILE: tradesPath, AGGREGATE_FILE: aggregatePath }
+        });
+        fs.writeFileSync(aggregatePath, JSON.stringify({ matchedGroups: [], externalTransfers: [
+            { timestamp: 4000, ethAmount: '5000000000000000000', note: 'pending snapshot' },
+            { timestamp: 2000, ethAmount: '3000000000000000000', note: 'wallet top-up' },
+            { timestamp: 3000, strkAmount: '4000000000000000000' },
+            { timestamp: 500, strkAmount: '1000000000000000000' }
+        ] }));
+        const output = run();
+        assert.match(output, /1970-01-01T00:00:00\.500Z: 0\.00000000 Eth, 1\.00000000 Strk \| outside comparison range/);
+        assert.match(output, /1970-01-01T00:00:02\.000Z: 3\.00000000 Eth, 0\.00000000 Strk \| excluded from gain\/loss; overlaps inferred change \| wallet top-up/);
+        assert.match(output, /1970-01-01T00:00:03\.000Z: 0\.00000000 Eth, 4\.00000000 Strk \| excluded from gain\/loss; overlaps inferred change/);
+        assert.match(output, /1970-01-01T00:00:04\.000Z: 5\.00000000 Eth, 0\.00000000 Strk \| outside comparison range \| pending snapshot/);
+        assert.match(output, /Total recorded external transfers: 8\.00000000 Eth, 5\.00000000 Strk/);
+        assert.match(output, /Estimated inferred and other recorded transfers in this range: 3\.00000000 Eth, 4\.00000000 Strk/);
+        assert.match(output, /In total we have less 0\.00000000 Eth on matched trades/);
+        fs.writeFileSync(aggregatePath, JSON.stringify({ matchedGroups: [], externalTransfers: [] }));
+        assert.match(run(), /No recorded external transfers/);
+    } finally {
+        fs.rmSync(tradesPath, { force: true });
+        fs.rmSync(aggregatePath, { force: true });
+        fs.rmdirSync(dir);
+    }
+});
+
+test('overview infers transfers using archived trades and combines them with smaller recorded transfers', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trader-inferred-transfer-test-'));
+    const tradesPath = path.join(dir, 'trades.json');
+    const archivePath = path.join(dir, 'trades_matched_2024_1_1.json');
+    const aggregatePath = path.join(dir, 'aggregate.json');
+    try {
+        fs.writeFileSync(tradesPath, JSON.stringify([
+            trade('first', 1000),
+            trade('second', 3000, { sell: 'strk', sellAmount: '2000000000000000000', buyAmount: '1000000000000000000', balanceEth: '13000000000000000000', balanceStrk: '220000000000000000000' }),
+            trade('last', 4000, { balanceEth: '12001000000000000000', balanceStrk: '222000000000000000000' })
+        ]));
+        fs.writeFileSync(archivePath, JSON.stringify([
+            trade('archived', 2000, { balanceEth: '12000000000000000000', balanceStrk: '22000000000000000000' })
+        ]));
+        fs.writeFileSync(aggregatePath, JSON.stringify({ matchedGroups: [], externalTransfers: [
+            { timestamp: 2500, strkAmount: '200000000000000000000' },
+            { timestamp: 3500, ethAmount: '1000000000000000' }
+        ] }));
+        const output = execFileSync(process.execPath, [path.join(__dirname, '..', 'dist', 'reporting.js'), 'overview'], {
+            encoding: 'utf8', env: { ...process.env, ...reportEnv, TRADE_FILE: tradesPath, AGGREGATE_FILE: aggregatePath }
+        });
+        assert.match(output, /  1970-01-01T00:00:02\.000Z: 3\.00000000 Eth, 0\.00000000 Strk/);
+        assert.match(output, /  1970-01-01T00:00:03\.000Z: 0\.00000000 Eth, 200\.00000000 Strk/);
+        assert.match(output, /200\.00000000 Strk \| excluded from gain\/loss; overlaps inferred change/);
+        assert.match(output, /0\.00100000 Eth, 0\.00000000 Strk \| excluded from gain\/loss/);
+        assert.match(output, /Estimated inferred and other recorded transfers in this range: 3\.00100000 Eth, 200\.00000000 Strk/);
+        assert.match(output, /In total we have more 3\.00000000 Eth on matched trades/);
+        assert.match(output, /Estimated change excluding inferred and other recorded transfers: -1\.00000000 Eth, 2\.00000000 Strk \| total: 0\.00000000 Eth/);
+    } finally {
+        for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name));
+        fs.rmdirSync(dir);
+    }
+});
+
+test('overview ignores inferred changes with either negative amount without dropping recorded transfers', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trader-negative-inference-test-'));
+    const tradesPath = path.join(dir, 'trades.json');
+    const aggregatePath = path.join(dir, 'aggregate.json');
+    try {
+        const trades = [
+            trade('first', 1000),
+            trade('negative-eth', 2000, { balanceEth: '8980000000000000000', balanceStrk: '142000000000000000000' }),
+            trade('negative-strk', 3000, { sell: 'strk', sellAmount: '2000000000000000000', buyAmount: '1000000000000000000', balanceEth: '10180000000000000000', balanceStrk: '20000000000000000000' }),
+            trade('both-negative', 4000, { balanceEth: '9130000000000000000', balanceStrk: '20000000000000000000' }),
+            trade('eth-top-up', 5000, { balanceEth: '8630000000000000000', balanceStrk: '22000000000000000000' }),
+            trade('strk-top-up', 6000, { balanceEth: '7630000000000000000', balanceStrk: '174000000000000000000' })
+        ];
+        fs.writeFileSync(tradesPath, JSON.stringify(trades));
+        fs.writeFileSync(aggregatePath, JSON.stringify({ matchedGroups: [], externalTransfers: [
+            { timestamp: 1500, strkAmount: '2000000000000000000' }
+        ] }));
+        const run = () => execFileSync(process.execPath, [path.join(__dirname, '..', 'dist', 'reporting.js'), 'overview'], {
+            encoding: 'utf8', env: { ...process.env, ...reportEnv, TRADE_FILE: tradesPath, AGGREGATE_FILE: aggregatePath }
+        });
+        const output = run();
+        assert.match(output, /Ignored 3 balance change\(s\) with negative amounts/);
+        assert.doesNotMatch(output, /  1970-01-01T00:00:0[234]\.000Z:/);
+        assert.match(output, /  1970-01-01T00:00:05\.000Z: 0\.50000000 Eth, 0\.00000000 Strk/);
+        assert.match(output, /  1970-01-01T00:00:06\.000Z: 0\.00000000 Eth, 150\.00000000 Strk/);
+        assert.match(output, /2\.00000000 Strk \| excluded from gain\/loss/);
+        assert.doesNotMatch(output, /overlaps inferred change/);
+        assert.match(output, /Estimated inferred and other recorded transfers in this range: 0\.50000000 Eth, 152\.00000000 Strk/);
+        assert.match(output, /Estimated change excluding inferred and other recorded transfers: -2\.87000000 Eth, 2\.00000000 Strk \| total: -1\.87000000 Eth/);
+
+        fs.writeFileSync(tradesPath, JSON.stringify(trades.slice(0, 2)));
+        assert.match(run(), /none above 0\.01 Eth or 100 Strk with non-negative amounts/);
+    } finally {
+        for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name));
+        fs.rmdirSync(dir);
+    }
+});
+
+test('overview rounds amounts to eight decimals and shows the later top-up timestamp', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trader-overview-format-test-'));
+    const tradesPath = path.join(dir, 'trades.json');
+    const aggregatePath = path.join(dir, 'aggregate.json');
+    try {
+        fs.writeFileSync(tradesPath, JSON.stringify([
+            trade('first', 1000, { balanceEth: '10000000000123456789' }),
+            trade('last', 3000, { balanceEth: '12000000006777777777', balanceStrk: '22000000000000000000' })
+        ]));
+        fs.writeFileSync(aggregatePath, JSON.stringify({ matchedGroups: [], externalTransfers: [] }));
+        const output = execFileSync(process.execPath, [path.join(__dirname, '..', 'dist', 'reporting.js'), 'overview'], {
+            encoding: 'utf8', env: { ...process.env, ...reportEnv, TRADE_FILE: tradesPath, AGGREGATE_FILE: aggregatePath }
+        });
+        assert.match(output, /Initial Balance - Eth: 10\.00000000 \| Strk: 20\.00000000/);
+        assert.match(output, /Last Balance - Eth: 12\.00000001 \| Strk: 22\.00000000/);
+        assert.match(output, /  1970-01-01T00:00:03\.000Z: 3\.00000001 Eth, 0\.00000000 Strk/);
+        assert.doesNotMatch(output, /1970-01-01T00:00:01\.000Z/);
+    } finally {
+        fs.rmSync(tradesPath, { force: true });
+        fs.rmSync(aggregatePath, { force: true });
+        fs.rmdirSync(dir);
+    }
+});
+
+test('transfer inference uses the progress thresholds and preserves signed residuals', () => {
+    const [first, boundary, withdrawal] = toReportTransactions([
+        trade('first', 1000),
+        trade('boundary', 2000, { balanceEth: '9010000000000000000', balanceStrk: '122000000000000000000' }),
+        trade('withdrawal', 3000, { sell: 'strk', sellAmount: '2000000000000000000', buyAmount: '1000000000000000000', balanceEth: '9000000000000000000', balanceStrk: '120000000000000000000' })
+    ]);
+    assert.equal(inferExternalTransfer(first, boundary), undefined);
+    const inferred = inferExternalTransfer(boundary, withdrawal);
+    assert.equal(inferred.eth.toString(), '-1010000000000000000');
+    assert.equal(inferred.strk.toString(), '0');
 });
 
 test('extraction and backfill persist the matched counter after opener trades are archived', () => {

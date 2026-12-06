@@ -4,7 +4,7 @@ import { BigNumber } from "@ethersproject/bignumber";
 import { RATIO_MULTI } from "./conts";
 import { getTxRatio } from "./quote";
 import { TrendGapAdjustment, TxData } from "./types";
-import { MatchedEntry, ReportTransaction, buildBalanceTurningPoints, buildMatchedEntries, buildProgressSeries, computeMatchGroupTotals, getAverageActualFeesStrk, getMatchGroups, toReportTransactions } from "./matching";
+import { MatchedEntry, ReportTransaction, buildBalanceTurningPoints, buildMatchedEntries, buildProgressSeries, computeMatchGroupTotals, getAverageActualFeesStrk, getMatchGroups, inferExternalTransfer, toReportTransactions } from "./matching";
 import { AggregateData, ExternalTransfer, getAggregateData } from "./aggregate";
 import { loadArchivedTransactions } from "./archives";
 
@@ -56,7 +56,7 @@ function sumExternalTransfers(transfers: ExternalTransfer[], from: number, to: n
     return { eth, strk }
 }
 
-function reportOverview(transactions: ReportTransaction[], aggregate: AggregateData) {
+function reportOverview(transactions: ReportTransaction[], aggregate: AggregateData, history: ReportTransaction[]) {
     console.log('-----------------------Overview------------------------');
     const firstMatchedTradeIndex = transactions.findIndex(({ matchedBy }, i) => i > 0 && !!matchedBy)
     if (firstMatchedTradeIndex < 0) {
@@ -69,18 +69,50 @@ function reportOverview(transactions: ReportTransaction[], aggregate: AggregateD
     const lastTrade = transactions[transactions.length - 1]
     printBalance('Last Balance', lastTrade.balanceEth, lastTrade.balanceStrk, lastTrade.date)
 
-    const { eth: transferredEth, strk: transferredStrk } = sumExternalTransfers(
-        aggregate.externalTransfers, firstTrade.date.getTime(), lastTrade.date.getTime())
-    if (transferredEth.gt(0) || transferredStrk.gt(0)) {
-        console.log(`Excluding known external transfers in this range: ${formatBig(transferredEth)} Eth, ${formatBig(transferredStrk)} Strk`)
+    const firstTime = firstTrade.date.getTime()
+    const lastTime = lastTrade.date.getTime()
+    const comparisonHistory = history.filter(t => t.date.getTime() >= firstTime && t.date.getTime() <= lastTime)
+    const balanceChanges = comparisonHistory.slice(1).map((current, i) => ({
+        previous: comparisonHistory[i],
+        current,
+        amount: inferExternalTransfer(comparisonHistory[i], current)
+    })).filter((interval): interval is { previous: ReportTransaction, current: ReportTransaction, amount: { eth: BigNumber, strk: BigNumber } } => !!interval.amount)
+    const inferred = balanceChanges.filter(({ amount }) => !amount.eth.isNegative() && !amount.strk.isNegative())
+    const coveredByInference = (timestamp: number) => inferred.some(({ previous, current }) =>
+        timestamp > previous.date.getTime() && timestamp <= current.date.getTime())
+    const manualOnly = aggregate.externalTransfers.filter(t => !coveredByInference(t.timestamp))
+    let { eth: transferredEth, strk: transferredStrk } = sumExternalTransfers(manualOnly, firstTime, lastTime)
+    console.log('Inferred top-ups (estimates; may include fees or missing trades):')
+    if (inferred.length === 0) console.log('  none above 0.01 Eth or 100 Strk with non-negative amounts')
+    for (const { previous, current, amount } of inferred) {
+        console.log(`  ${formatDayMonthYear(current.date)}: ${formatBig(amount.eth)} Eth, ${formatBig(amount.strk)} Strk`)
+        transferredEth = transferredEth.add(amount.eth)
+        transferredStrk = transferredStrk.add(amount.strk)
     }
+    const transfers = [...aggregate.externalTransfers].sort((a, b) => a.timestamp - b.timestamp)
+    if (transfers.length === 0) {
+        console.log('No recorded external transfers')
+    } else {
+        console.log('Recorded external transfers:')
+        for (const transfer of transfers) {
+            const inRange = transfer.timestamp >= firstTime && transfer.timestamp <= lastTime
+            const eth = BigNumber.from(transfer.ethAmount ?? 0)
+            const strk = BigNumber.from(transfer.strkAmount ?? 0)
+            const status = !inRange ? 'outside comparison range' : coveredByInference(transfer.timestamp) ? 'excluded from gain/loss; overlaps inferred change' : 'excluded from gain/loss'
+            console.log(`  ${formatDayMonthYear(new Date(transfer.timestamp))}: ${formatBig(eth)} Eth, ${formatBig(strk)} Strk | ${status}${transfer.note ? ` | ${transfer.note}` : ''}`)
+        }
+        const total = sumExternalTransfers(transfers, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY)
+        console.log(`Total recorded external transfers: ${formatBig(total.eth)} Eth, ${formatBig(total.strk)} Strk`)
+    }
+    console.log(`Estimated inferred and other recorded transfers in this range: ${formatBig(transferredEth)} Eth, ${formatBig(transferredStrk)} Strk`)
 
     const firstBalanceEth = firstTrade.balanceEth
     const firstBalanceStrk = firstTrade.balanceStrk
-    // deposits inflate the last balance, so subtract them before comparing to the initial balance
-    const lastBalanceEth = lastTrade.balanceEth.sub(transferredEth)
-    const lastBalanceStrk = lastTrade.balanceStrk.sub(transferredStrk)
+    const recorded = sumExternalTransfers(aggregate.externalTransfers, firstTime, lastTime)
+    const lastBalanceEth = lastTrade.balanceEth.sub(recorded.eth)
+    const lastBalanceStrk = lastTrade.balanceStrk.sub(recorded.strk)
 
+    console.log('Balance change excluding recorded transfers only:')
     if (firstBalanceEth.lt(lastBalanceEth)) {
         console.log(`We have more ${formatBig(lastBalanceEth.sub(firstBalanceEth))} Eth on matched trades`)
     } else {
@@ -100,6 +132,10 @@ function reportOverview(transactions: ReportTransaction[], aggregate: AggregateD
     } else {
         console.log(`In total we have less ${formatBig(totalBalanceStart.sub(totalBalanceEnd))} Eth on matched trades`)
     }
+    const estimatedEth = lastTrade.balanceEth.sub(transferredEth).sub(firstBalanceEth)
+    const estimatedStrk = lastTrade.balanceStrk.sub(transferredStrk).sub(firstBalanceStrk)
+    const estimatedTotal = estimatedEth.add(estimatedStrk.mul(lastTradeEth).div(lastTradeStrk))
+    console.log(`Estimated change excluding top ups: ${formatBig(estimatedEth)} Eth, ${formatBig(estimatedStrk)} Strk | total: ${formatBig(estimatedTotal)} Eth`)
 }
 
 // ---------------------------------------------------------------------------
@@ -360,7 +396,7 @@ function reportUnmatched(transactions: ReportTransaction[]) {
         const sell = t.isSellingEth ? 'eth' : 'strk'
         const ratio = getTxRatio(sell, t.sellAmount, t.buyAmount)
         const direction = t.isSellingEth ? 'ETH->STRK' : 'STRK->ETH'
-        console.log(`${formatDayMonth(t.date)}: ratio: ${(ratio.toNumber() / RATIO_MULTI).toFixed(2)} ${direction} sell: ${formatBig8(t.sellAmount)} | buy: ${formatBig8(t.buyAmount)}${knifeNote(t.fallingKnifeCounter)}${trendNotes(t.trendGapAdjustment ? [t.trendGapAdjustment] : undefined)}`)
+        console.log(`${formatDayMonthYear(t.date)}: ratio: ${(ratio.toNumber() / RATIO_MULTI).toFixed(2)} ${direction} sell: ${formatBig8(t.sellAmount)} | buy: ${formatBig8(t.buyAmount)}${knifeNote(t.fallingKnifeCounter)}${trendNotes(t.trendGapAdjustment ? [t.trendGapAdjustment] : undefined)}`)
     }
     console.log(`${unmatched.length} unmatched trade(s) total, showing latest ${latest.length}`)
 }
@@ -493,7 +529,7 @@ type Report = {
 }
 
 const reports: Record<string, Report> = {
-    overview: { description: 'balances and gain/loss in eth terms', run: (t, _raw, agg) => reportOverview(t, agg) },
+    overview: { description: 'balances and gain/loss in eth terms', run: (t, raw, agg) => reportOverview(t, agg, buildBackwardsTransactions(raw)) },
     open: { description: 'open trades (ratios of unmatched eth sells) and trade counts', run: (t) => reportOpen(t) },
     matched: { description: 'matched trade groups and sold vs bought comparison (rounded, totals only)', run: (t, _raw, agg) => reportMatched(t, agg) },
     'matched-detail': { description: 'matched trade groups with per-group fee breakdown and closing tx hash', run: (t, _raw, agg) => reportMatchedDetail(t, agg) },

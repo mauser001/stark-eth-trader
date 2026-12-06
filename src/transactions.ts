@@ -254,7 +254,7 @@ export async function checkTransactions(provider: RpcProvider, account: Account)
     }
     // report the trade to the webapp exactly once, right after its balances/amounts became known
     if (justConfirmedBalance) {
-        await reportTradeToWebapp(latest)
+        void reportTradeToWebapp(latest, transactions)
     }
     const unMatched = transactions.filter((t) => !t.matchedBy)
     let tx: TxData | undefined = undefined

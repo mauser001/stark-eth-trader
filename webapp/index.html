@@ -7,7 +7,7 @@
     <title>Trader Dashboard</title>
     <link rel="manifest" href="manifest.webmanifest">
     <meta name="theme-color" content="#171b21">
-    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/style.css?v=2">
 </head>
 
 <body>
@@ -41,12 +41,13 @@
 
         <section class="cards">
             <div class="card">
-                <div class="card-label">ETH Balance</div>
-                <div class="card-value" id="balance-eth">-</div>
+                <div class="card-label">Balances</div>
+                <div class="card-value" id="balances">-</div>
             </div>
             <div class="card">
-                <div class="card-label">STRK Balance</div>
-                <div class="card-value" id="balance-strk">-</div>
+                <div class="card-label">Open trades</div>
+                <div class="card-value" id="open-trades">-</div>
+                <div class="muted" id="latest-open-trade"></div>
             </div>
         </section>
 
@@ -89,7 +90,7 @@
     </div>
 
     <script src="js/chart.min.js"></script>
-    <script src="js/app.js?v=12"></script>
+    <script src="js/app.js?v=13"></script>
 </body>
 
 </html>

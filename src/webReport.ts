@@ -1,6 +1,5 @@
 import { BigNumber } from "@ethersproject/bignumber";
-import { getTransactionData } from "./transactions";
-import { ReportTransaction, buildBalanceTurningPoints, buildNextOpenTrade, buildWebProgress, buildWebTradeEntries, computeMatchGroupTotals, dayKey, getAverageActualFeesStrk, getMatchGroups, openerHashesOf, toReportTransactions } from "./matching";
+import { ReportTransaction, buildBalanceTurningPoints, buildNextOpenTrade, buildOpenTradeSummary, buildWebProgress, buildWebTradeEntries, computeMatchGroupTotals, dayKey, getAverageActualFeesStrk, getMatchGroups, openerHashesOf, toReportTransactions } from "./matching";
 import { loadArchivedTransactions } from "./archives";
 import { TxData } from "./types";
 import { getBestTx } from "./quote";
@@ -12,12 +11,20 @@ import { getBestTx } from "./quote";
 
 const WEBAPP_URL = process.env.WEBAPP_URL
 const WEBAPP_SECRET = process.env.WEBAPP_SECRET
+let reportQueue: Promise<void> = Promise.resolve()
 
-async function postToWebapp(body: object): Promise<void> {
+function enqueueReport<T>(report: () => Promise<T>): Promise<T> {
+    const result = reportQueue.then(report)
+    reportQueue = result.then(() => undefined, e => { console.warn('webapp report queue failed: ', e) })
+    return result
+}
+
+async function postToWebapp(body: object): Promise<boolean> {
     const res = await fetch(WEBAPP_URL!, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Report-Secret': WEBAPP_SECRET! },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000)
     })
     const text = await res.text().catch(() => '')
     // ingest.php always replies with json - anything else (e.g. an html page from a wrong/redirected
@@ -30,14 +37,31 @@ async function postToWebapp(body: object): Promise<void> {
     }
     if (!res.ok || !parsed?.ok) {
         console.warn(`webapp report failed: ${res.status} ${text}`)
+        return false
     }
+    return true
+}
+
+export function reportOpenTradesToWebapp(transactions: TxData[]): Promise<boolean> {
+    return enqueueReport(async () => {
+        if (!WEBAPP_URL || !WEBAPP_SECRET) return true
+        try {
+            return await postToWebapp({ openTrades: buildOpenTradeSummary(transactions) })
+        } catch (e) {
+            console.warn('failed to report open trades to webapp: ', e)
+            return false
+        }
+    })
 }
 
 // called right after a new trade has been persisted locally
-export async function reportTradeToWebapp(newTx: TxData): Promise<void> {
+export function reportTradeToWebapp(newTx: TxData, raw: TxData[]): Promise<void> {
+    return enqueueReport(() => sendTradeToWebapp(newTx, raw))
+}
+
+async function sendTradeToWebapp(newTx: TxData, raw: TxData[]): Promise<void> {
     if (!WEBAPP_URL || !WEBAPP_SECRET) return
     try {
-        const raw = await getTransactionData()
         const transactions = toReportTransactions(raw)
         const latest = transactions.find(t => t.hash === newTx.hash) ?? transactions[transactions.length - 1]
         if (!latest) return
@@ -71,7 +95,8 @@ export async function reportTradeToWebapp(newTx: TxData): Promise<void> {
             dailyEntry = { date, netEth: dayNetEth.toString(), tradeCount: dayTradeCount }
         }
 
-        const trade = buildWebTradeEntries(transactions, fallbackFeeStrk).find(t => t.hash === latest.hash)
+        const tradeEntries = buildWebTradeEntries(transactions, fallbackFeeStrk)
+        const trade = tradeEntries.find(t => t.hash === latest.hash)
         if (!trade) return
         const turningPoints = buildBalanceTurningPoints(transactions).map(p => ({ date: dayKey(p.date.getTime()), direction: p.direction, diffEth: p.diffEth.toString(), diffStrk: p.diffStrk.toString() }))
 
@@ -81,9 +106,11 @@ export async function reportTradeToWebapp(newTx: TxData): Promise<void> {
         for (const t of raw) byHash.set(t.hash, t)
         const progress = buildWebProgress(toReportTransactions(Array.from(byHash.values())))
 
-        const nextOpen = buildNextOpenTrade(transactions, getBestTx(raw.filter(t => !t.matchedBy))?.hash, fallbackFeeStrk)
+        const liveOpen = raw.filter(t => t.hash !== 'initial' && !t.matchedBy)
+        const nextOpen = buildNextOpenTrade(transactions, getBestTx(liveOpen)?.hash, fallbackFeeStrk)
 
-        await postToWebapp({ current, balancePoint, trade, removeTradeHashes, dailyEntry, turningPoints, progress, nextOpen })
+        const openTrades = buildOpenTradeSummary(liveOpen)
+        await postToWebapp({ current, balancePoint, trade, removeTradeHashes, dailyEntry, turningPoints, progress, nextOpen, openTrades })
     } catch (e) {
         console.warn('failed to report trade to webapp: ', e)
     }
